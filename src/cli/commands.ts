@@ -262,6 +262,18 @@ export const COMMANDS: CommandSpec[] = [
     summary: "Resize the viewport",
   },
   {
+    path: ["emulate-media"],
+    tool: "browser_emulate_media",
+    flags: {
+      "color-scheme": {
+        key: "colorScheme",
+        type: "string",
+        desc: "dark|light|no-preference|system (system clears emulation and follows the OS)",
+      },
+    },
+    summary: "Emulate prefers-color-scheme on the current page, in place",
+  },
+  {
     path: ["console"],
     tool: "browser_console_messages",
     flags: { clear: { type: "boolean", desc: "clear after retrieving" } },
@@ -474,6 +486,16 @@ function buildArgs(spec: CommandSpec, positionals: string[], flags: Record<strin
       args.script = readFileSync(0, "utf8");
     }
     if (!args.script) throw new CliError("eval needs a script (positional or stdin)");
+  }
+
+  if (spec.tool === "browser_emulate_media") {
+    const ok = ["dark", "light", "no-preference", "system"];
+    if (typeof args.colorScheme !== "string") {
+      throw new CliError(`Missing --color-scheme\n\n${usageFor(spec)}`);
+    }
+    if (!ok.includes(args.colorScheme)) {
+      throw new CliError(`--color-scheme must be one of ${ok.join("|")}, got: ${args.colorScheme}`);
+    }
   }
 
   return args;

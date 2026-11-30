@@ -349,6 +349,16 @@ server.tool(
 );
 
 server.tool(
+  "browser_emulate_media",
+  "Emulate prefers-color-scheme on the session's current page, in place (no new context or navigation). 'system' removes the emulation so the page follows the OS.",
+  {
+    session: z.string().describe("Session name"),
+    colorScheme: z.enum(["dark", "light", "no-preference", "system"]).describe("Color scheme to emulate"),
+  },
+  async (args) => wrap(() => actions.browserEmulateMedia(args)),
+);
+
+server.tool(
   "browser_console_messages",
   "Get console messages from the page",
   {

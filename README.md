@@ -82,7 +82,7 @@ bp session destroy web
 Command groups (run `bp --help`, or `bp <command> --help`, for the full list):
 `bp session create|list|destroy`, `bp storage save|load|list|delete|lock|unlock`, and the browser
 verbs `navigate back snapshot screenshot click type press hover drag select upload fill dialog wait
-eval resize console network download tabs`. Global flags: `-s/--session <name>`, `--json`. Notables:
+eval resize emulate-media console network download tabs`. Global flags: `-s/--session <name>`, `--json`. Notables:
 `screenshot -o <file>`, `fill --field 'sel=value'` (repeatable) or `--fields-json '[…]'`,
 `eval` reads JS from the argument or stdin. For `electron` sessions, `bp electron-eval` runs JS in
 the Electron **main** process (the script body receives the Electron module as `electron`).
@@ -221,6 +221,7 @@ See [`docs/tauri.md`](docs/tauri.md) for the full command set and caveats. In br
 | `browser_wait_for` | Wait for element or page load |
 | `browser_evaluate` | Execute JavaScript in page context |
 | `browser_resize` | Resize browser viewport |
+| `browser_emulate_media` | Emulate `prefers-color-scheme` (`dark`/`light`/`no-preference`, or `system` to follow the OS) on the current page, in place |
 | `browser_console_messages` | Get console log messages |
 | `browser_network_requests` | Get network requests |
 | `browser_downloads` | List downloads captured by the session |

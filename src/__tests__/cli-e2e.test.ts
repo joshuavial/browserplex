@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { chromium } from 'playwright';
 
 const CLI = path.resolve('dist/cli/index.js');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -85,6 +86,37 @@ describe('bp CLI e2e (separate processes, isolated daemon dir)', () => {
     expect(parsed.ok).toBe(true);
     expect(JSON.stringify(parsed.data)).toContain('cli-e2e-marker');
   }, 30_000);
+
+  it('emulate-media switches prefers-color-scheme in place and system clears it', async () => {
+    const scheme =
+      "matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'none'";
+    // Headless default with no forced override, read straight from Playwright.
+    const browser = await chromium.launch({ headless: true });
+    const ctx = await browser.newContext({ colorScheme: null });
+    const baseline = (await (await ctx.newPage()).evaluate(scheme)) as string;
+    await browser.close();
+
+    await bp(['navigate', 'data:text/html,<p>media</p>', '-s', 'app']);
+    await bp(['eval', '-s', 'app', 'window.__mediaMarker = 42; 1']);
+
+    expect((await bp(['emulate-media', '--color-scheme', 'dark', '-s', 'app'])).code).toBe(0);
+    expect((await bp(['eval', '-s', 'app', scheme])).out).toBe('"dark"');
+
+    expect((await bp(['emulate-media', '--color-scheme', 'light', '-s', 'app'])).code).toBe(0);
+    expect((await bp(['eval', '-s', 'app', scheme])).out).toBe('"light"');
+
+    await bp(['emulate-media', '--color-scheme', 'dark', '-s', 'app']);
+    const sys = await bp(['emulate-media', '--color-scheme', 'system', '-s', 'app']);
+    expect(sys.code).toBe(0);
+    expect((await bp(['eval', '-s', 'app', scheme])).out).toBe(JSON.stringify(baseline));
+
+    // same page: no navigation or new context happened
+    expect((await bp(['eval', '-s', 'app', 'window.__mediaMarker'])).out).toBe('42');
+
+    const bad = await bp(['emulate-media', '--color-scheme', 'purple', '-s', 'app']);
+    expect(bad.code).toBe(2);
+    expect(bad.err).toMatch(/dark\|light\|no-preference\|system/);
+  }, 60_000);
 
   it('reports daemon status and stops the daemon', async () => {
     const status = await bp(['daemon', 'status']);

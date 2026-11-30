@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+- **`bp emulate-media --color-scheme dark|light|no-preference|system`** (MCP `browser_emulate_media`):
+  calls Playwright `page.emulateMedia` on the session's current page without a new context or
+  navigation. `system` clears the emulation so the page follows the OS appearance.
+
 ## [0.7.0] - 2026-11-12
 
 ### Added

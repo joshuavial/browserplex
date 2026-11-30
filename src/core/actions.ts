@@ -664,6 +664,25 @@ export async function browserResize(args: {
   return { text: `Resized viewport to ${args.width}x${args.height}` };
 }
 
+const COLOR_SCHEMES = ["dark", "light", "no-preference", "system"] as const;
+export type ColorSchemeArg = (typeof COLOR_SCHEMES)[number];
+
+// Change prefers-color-scheme on the session's current page in place (no new context, no
+// navigation). "system" passes null, which removes the emulation so the page follows the OS.
+export async function browserEmulateMedia(args: {
+  session: string;
+  colorScheme: string;
+}): Promise<ActionResult> {
+  const s = sessionManager.getOrThrow(args.session);
+  requirePageBacked(s, "browser_emulate_media");
+  if (!COLOR_SCHEMES.includes(args.colorScheme as ColorSchemeArg)) {
+    throw new Error(`colorScheme must be one of ${COLOR_SCHEMES.join("|")}, got: ${args.colorScheme}`);
+  }
+  const scheme = args.colorScheme === "system" ? null : (args.colorScheme as "dark" | "light" | "no-preference");
+  await s.page.emulateMedia({ colorScheme: scheme });
+  return { text: `Emulated prefers-color-scheme: ${args.colorScheme}` };
+}
+
 export async function browserConsoleMessages(args: {
   session: string;
   clear?: boolean;
