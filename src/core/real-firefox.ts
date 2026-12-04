@@ -595,29 +595,47 @@ export async function defaultFindProfileOwnerPids(
     });
 
   if (hasParentLock) {
-    const pidsToCheck =
-      candidatePids ?? (await defaultFindRunningFirefoxPids(DEFAULT_FIREFOX_APP_MAC));
-    if (pidsToCheck.length > 0) {
-      const validPids = pidsToCheck.filter((p) => Number.isInteger(p) && p > 0);
-      if (validPids.length === 0) {
-        throw new Error(`Invalid candidate Firefox PIDs: ${JSON.stringify(pidsToCheck)}`);
+    if (candidatePids !== undefined) {
+      if (candidatePids.length > 0) {
+        const validPids = candidatePids.filter((p) => Number.isInteger(p) && p > 0);
+        if (validPids.length === 0) {
+          throw new Error(`Invalid candidate Firefox PIDs: ${JSON.stringify(candidatePids)}`);
+        }
+        for (const pid of await runLsofForLock(
+          lsofBin,
+          ["-n", "-P", "-w", "-a", "-p", validPids.join(","), "-t", parentLockPath],
+          parentLockPath,
+          10_000,
+        )) {
+          pids.add(pid);
+        }
       }
-      for (const pid of await runLsofForLock(
-        lsofBin,
-        ["-n", "-P", "-w", "-a", "-p", validPids.join(","), "-t", parentLockPath],
-        parentLockPath,
-        10_000,
-      )) {
-        pids.add(pid);
+    } else {
+      // Unfiltered inspection: try fast `-p` check against default Firefox PIDs first (<20ms),
+      // then fall back to an unfiltered `lsof -t <parentLockPath>` scan so locks held by non-default
+      // Firefox binaries (e.g. Firefox Nightly / Developer Edition / custom path) are never missed.
+      const fastPids = (await defaultFindRunningFirefoxPids(DEFAULT_FIREFOX_APP_MAC)).filter(
+        (p) => Number.isInteger(p) && p > 0,
+      );
+      if (fastPids.length > 0) {
+        for (const pid of await runLsofForLock(
+          lsofBin,
+          ["-n", "-P", "-w", "-a", "-p", fastPids.join(","), "-t", parentLockPath],
+          parentLockPath,
+          10_000,
+        )) {
+          pids.add(pid);
+        }
       }
-    } else if (candidatePids === undefined) {
-      for (const pid of await runLsofForLock(
-        lsofBin,
-        ["-n", "-P", "-w", "-t", parentLockPath],
-        parentLockPath,
-        30_000,
-      )) {
-        pids.add(pid);
+      if (pids.size === 0) {
+        for (const pid of await runLsofForLock(
+          lsofBin,
+          ["-n", "-P", "-w", "-t", parentLockPath],
+          parentLockPath,
+          30_000,
+        )) {
+          pids.add(pid);
+        }
       }
     }
   }
@@ -1400,6 +1418,28 @@ export async function connectRealFirefox(
         }
       }
 
+      // Before treating the target profile as unused, also inspect its lock without the configured
+      // Firefox binary PID filter so a live profile held by another binary (e.g. Firefox Nightly or
+      // Developer Edition when --firefox-app is the default) is never modified or relaunched over.
+      if (profileOwnerPids.length === 0) {
+        let unfilteredOwners: number[];
+        try {
+          unfilteredOwners = await findProfileOwnerPids(resolvedProfileDir);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new Error(
+            `Refusing --relaunch for profile '${resolvedProfileDir}': failed to verify profile lock owner (${detail}).`,
+          );
+        }
+        if (unfilteredOwners.length > 0) {
+          for (const pid of unfilteredOwners) protectedRealFirefoxPids.add(pid);
+          throw new Error(
+            `Refusing --relaunch for profile '${resolvedProfileDir}': profile lock is held by running process(es) (${unfilteredOwners.join(", ")}) ` +
+              `not matching '${firefoxApp}'. Pass --firefox-app <path> to match that Firefox binary or close it first.`,
+          );
+        }
+      }
+
       if (profileOwnerPids.length === 1) {
         const targetPid = profileOwnerPids[0];
         await requestGracefulQuit(targetPid);
@@ -1515,19 +1555,24 @@ export async function connectRealFirefox(
           }
         }
 
-        if (restoreProfileDir) {
+        const dirsToVerify = restoreProfileDir ? [restoreProfileDir] : knownProfiles;
+        for (const dir of dirsToVerify) {
           let existingOwners: number[];
           try {
-            existingOwners = await findProfileOwnerPids(restoreProfileDir, allFirefoxPids);
+            // Pass no candidatePids filter so locks held by non-matching Firefox binaries
+            // (e.g. Firefox Nightly / Developer Edition) are detected via unfiltered lsof / lock symlink.
+            existingOwners = await findProfileOwnerPids(dir);
           } catch (err) {
             const detail = err instanceof Error ? err.message : String(err);
             throw new Error(
-              `Refusing --relaunch: failed to verify profile lock owner for '${restoreProfileDir}' (${detail}).`,
+              `Refusing --relaunch: failed to verify profile lock owner for '${dir}' (${detail}).`,
             );
           }
           if (existingOwners.length > 0) {
+            for (const pid of existingOwners) protectedRealFirefoxPids.add(pid);
             throw new Error(
-              `Refusing --relaunch: profile '${restoreProfileDir}' is locked by running process(es) (${existingOwners.join(", ")}) not matching '${firefoxApp}'.`,
+              `Refusing --relaunch: profile '${dir}' is locked by running process(es) (${existingOwners.join(", ")}) ` +
+                `not matching '${firefoxApp}'. Pass --firefox-app <path> to match that Firefox binary or close it first.`,
             );
           }
         }

@@ -32,7 +32,7 @@ bp session create x-likes --browser real-firefox --relaunch
 open -g -a "/Applications/Firefox.app" --args --remote-debugging-port 9222
 ```
 
-`--relaunch` is **fail-closed**: Browserplex resolves `lsof` by absolute system path (`/usr/sbin/lsof` on macOS; standard `/usr/bin/lsof`, `/bin/lsof`, `/usr/sbin/lsof`, `/sbin/lsof` on Linux) rather than relying on the daemon's `PATH`. If process or lock-owner inspection errors, or if any Firefox instance is running whose profile ownership cannot be proven (with or without `--firefox-profile`), `bp` refuses immediately without quitting Firefox, writing `prefs.js`, or launching a new instance.
+`--relaunch` is **fail-closed**: Browserplex resolves `lsof` by absolute system path (`/usr/sbin/lsof` on macOS; standard `/usr/bin/lsof`, `/bin/lsof`, `/usr/sbin/lsof`, `/sbin/lsof` on Linux) rather than relying on the daemon's `PATH`. If process or lock-owner inspection errors, if any running Firefox instance has an unproven profile owner, or if the target profile's `.parentlock`/`lock` is held by another live process not matching `--firefox-app` (such as Firefox Nightly or Developer Edition), `bp` refuses immediately without quitting Firefox, writing `prefs.js`, removing endpoint files, or launching a new instance.
 
 Optional `session create` flags for `real-firefox`:
 

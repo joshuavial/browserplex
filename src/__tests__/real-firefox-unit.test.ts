@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -787,6 +787,124 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     expect(requestGracefulQuit).not.toHaveBeenCalled();
     expect(startFirefoxBackground).not.toHaveBeenCalled();
     expect(await readFile(join(prof, "prefs.js"), "utf8")).toBe(initialPrefs);
+  });
+
+  it("fails closed when a non-matching Firefox binary holds the profile lock (.parentlock or Linux lock symlink), with and without --firefox-profile", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "bp-ff-nonmatching-owner-"));
+    tempDirs.push(rootDir);
+
+    const prof = join(rootDir, "Profiles", "aaaa.default-release");
+    await mkdir(prof, { recursive: true });
+    await writeFile(
+      join(rootDir, "profiles.ini"),
+      ["[Profile0]", "Name=default-release", "IsRelative=1", "Path=Profiles/aaaa.default-release", "Default=1"].join("\n"),
+    );
+    const lockFile = join(prof, ".parentlock");
+    await writeFile(lockFile, "");
+    await writeFile(join(prof, "sessionstore.jsonlz4"), "live-nightly-session");
+    const initialPrefs = 'user_pref("browser.startup.page", 1);\n';
+    await writeFile(join(prof, "prefs.js"), initialPrefs, "utf8");
+    const staleEndpoint = JSON.stringify({ ws_host: "127.0.0.1", ws_port: 1 });
+    await writeFile(join(prof, "WebDriverBiDiServer.json"), staleEndpoint, "utf8");
+
+    // Simulate Firefox Nightly / Developer Edition holding .parentlock while configured --firefox-app finds []
+    const holder = spawn(
+      process.execPath,
+      [
+        "-e",
+        "const fs = require('node:fs'); const fd = fs.openSync(process.argv[1], 'r+'); process.stdout.write('READY\\n'); setInterval(() => {}, 1000); void fd;",
+        lockFile,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    spawnedPidsToClean.push(holder.pid!);
+    await new Promise<void>((resolve, reject) => {
+      holder.once("error", reject);
+      holder.stdout!.on("data", (chunk: Buffer) => {
+        if (chunk.toString("utf8").includes("READY")) resolve();
+      });
+    });
+
+    const requestGracefulQuit = vi.fn();
+    const startFirefoxBackground = vi.fn();
+
+    try {
+      // 1. Explicit --firefox-profile when configured Firefox PID discovery returns []
+      await expect(
+        connectRealFirefox(
+          { sessionName: "nightly-prof", profileDir: prof, relaunch: true, startupTimeoutMs: 2000 },
+          undefined,
+          {
+            firefoxProfilesRoot: rootDir,
+            findRunningFirefoxPids: async () => [],
+            requestGracefulQuit,
+            startFirefoxBackground,
+          },
+        ),
+      ).rejects.toThrow(new RegExp(`Refusing --relaunch for profile[\\s\\S]*\\b${holder.pid}\\b[\\s\\S]*not matching`));
+
+      // 2. Auto-detect (without --firefox-profile) when configured Firefox PID discovery returns []
+      await expect(
+        connectRealFirefox(
+          { sessionName: "nightly-auto", relaunch: true, startupTimeoutMs: 2000 },
+          undefined,
+          {
+            firefoxProfilesRoot: rootDir,
+            findRunningFirefoxPids: async () => [],
+            requestGracefulQuit,
+            startFirefoxBackground,
+          },
+        ),
+      ).rejects.toThrow(new RegExp(`Refusing --relaunch: profile[\\s\\S]*\\b${holder.pid}\\b[\\s\\S]*not matching`));
+
+      // 3. Linux `lock` symlink (`127.0.1.1:+<pid>`) when .parentlock is absent and configured PID list is []
+      const linuxRoot = await mkdtemp(join(tmpdir(), "bp-ff-linux-lock-"));
+      tempDirs.push(linuxRoot);
+      const linuxProf = join(linuxRoot, "Profiles", "cccc.linux-default");
+      await mkdir(linuxProf, { recursive: true });
+      await writeFile(
+        join(linuxRoot, "profiles.ini"),
+        ["[Profile0]", "Name=linux", "IsRelative=1", "Path=Profiles/cccc.linux-default", "Default=1"].join("\n"),
+      );
+      await symlink(`127.0.1.1:+${holder.pid}`, join(linuxProf, "lock"));
+      await writeFile(join(linuxProf, "sessionstore.jsonlz4"), "linux-session");
+      await writeFile(join(linuxProf, "prefs.js"), initialPrefs, "utf8");
+
+      await expect(
+        connectRealFirefox(
+          { sessionName: "linux-prof", profileDir: linuxProf, relaunch: true, startupTimeoutMs: 2000 },
+          undefined,
+          {
+            firefoxProfilesRoot: linuxRoot,
+            findRunningFirefoxPids: async () => [],
+            requestGracefulQuit,
+            startFirefoxBackground,
+          },
+        ),
+      ).rejects.toThrow(new RegExp(`Refusing --relaunch for profile[\\s\\S]*\\b${holder.pid}\\b[\\s\\S]*not matching`));
+
+      await expect(
+        connectRealFirefox(
+          { sessionName: "linux-auto", relaunch: true, startupTimeoutMs: 2000 },
+          undefined,
+          {
+            firefoxProfilesRoot: linuxRoot,
+            findRunningFirefoxPids: async () => [],
+            requestGracefulQuit,
+            startFirefoxBackground,
+          },
+        ),
+      ).rejects.toThrow(new RegExp(`Refusing --relaunch: profile[\\s\\S]*\\b${holder.pid}\\b[\\s\\S]*not matching`));
+
+      expect(await readFile(join(linuxProf, "prefs.js"), "utf8")).toBe(initialPrefs);
+    } finally {
+      holder.kill("SIGTERM");
+    }
+
+    expect(requestGracefulQuit).not.toHaveBeenCalled();
+    expect(startFirefoxBackground).not.toHaveBeenCalled();
+    expect(await readFile(join(prof, "prefs.js"), "utf8")).toBe(initialPrefs);
+    expect(await readFile(join(prof, "WebDriverBiDiServer.json"), "utf8")).toBe(staleEndpoint);
   });
 
   it("pins new-tab navigation to newCtx even if a concurrent tabs switch mutates activeContext", async () => {
