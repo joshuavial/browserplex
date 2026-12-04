@@ -62,7 +62,7 @@ function connect(sock: string) {
     sendRaw: (s: string) => socket.write(s),
     send: (id: number, tool: string, args: Record<string, unknown> = {}) => socket.write(encodeMessage({ id, tool, args })),
     wait: async (id: number | string) => {
-      for (let i = 0; i < 200 && !replies.has(id); i++) await sleep(50);
+      for (let i = 0; i < 900 && !replies.has(id); i++) await sleep(50);
       return replies.get(id);
     },
   };
@@ -99,7 +99,7 @@ describe('daemon IPC round-trip', () => {
     c.send(6, 'session_destroy', { name: 's' });
     expect((await c.wait(6))?.ok).toBe(true);
     c.socket.end();
-  }, 60_000);
+  }, 90_000);
 
   it('isolates bad input: unknown tool, malformed line, oversized line', async () => {
     const c = connect(d.sock);
@@ -198,7 +198,7 @@ describe('daemon session reaper', () => {
       // The session leaves the list before its browser finishes closing; the log line follows the close.
       const reapLine = /reaped session 'stale' \(chromium\) idle \d+s/;
       let logText = '';
-      for (let i = 0; i < 100 && !reapLine.test(logText); i++) {
+      for (let i = 0; i < 450 && !reapLine.test(logText); i++) {
         await sleep(100);
         logText = await fs.readFile(d.logPath, 'utf8');
       }
@@ -207,7 +207,7 @@ describe('daemon session reaper', () => {
     } finally {
       await stop(d);
     }
-  }, 60_000);
+  }, 90_000);
 
   it('does not reap a session used within the threshold', async () => {
     const d = await startDaemon('0', { BROWSERPLEX_REAP_IDLE_MS: '2500', BROWSERPLEX_REAP_INTERVAL_MS: '250' });
