@@ -81,14 +81,23 @@ const OWNED_TAB_POPUP_GUARD_SCRIPT = `(() => {
     writable: false,
   });
 
+  // window.open() is blocked unless it names a target inside this tab (_self/_parent/_top or an
+  // existing frame). No target or "" means a new tab, so it stays blocked.
+  const nativeOpen = window.open;
+  const guardedOpen = function (url, target) {
+    if (target != null && String(target) !== "" && isSameTabTarget(target)) {
+      return nativeOpen.apply(window, arguments);
+    }
+    return null;
+  };
   try {
     Object.defineProperty(window, "open", {
-      value: function () { return null; },
+      value: guardedOpen,
       writable: true,
       configurable: true,
     });
   } catch {
-    window.open = () => null;
+    window.open = guardedOpen;
   }
 
   const isSameTabTarget = (t) => {

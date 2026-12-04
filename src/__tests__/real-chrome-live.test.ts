@@ -363,6 +363,13 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     expect((await queryChromeTargets(cdpWsUrl)).filter((t) => t.type === "page")).toHaveLength(2);
     await actions.browserNavigate({ session: "live-chrome", url: feedUrl });
 
+    // window.open with a same-tab target still navigates (only new-tab opens are blocked).
+    await actions.browserEvaluate({ session: "live-chrome", script: "void window.open('/second', '_self')" });
+    await actions.browserWaitFor({ session: "live-chrome", selector: "#bottom-marker", state: "detached" });
+    const afterSelfOpenTitle = await actions.browserEvaluate({ session: "live-chrome", script: "document.title" });
+    expect(afterSelfOpenTitle.data).toBe("Second Chrome Tab");
+    await actions.browserNavigate({ session: "live-chrome", url: feedUrl });
+
     // Enter in a button-less form inside a shadow root (implicit submission, no click).
     await actions.browserType({ session: "live-chrome", selector: "#shadow-q", text: "cats", submit: true });
     await actions.browserWaitFor({ session: "live-chrome", selector: "#bottom-marker", state: "detached" });
