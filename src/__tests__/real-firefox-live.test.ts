@@ -1,8 +1,9 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as actions from "../core/actions.js";
 import {
@@ -334,6 +335,13 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
       /not supported for real-firefox/,
     );
 
+    const largeEval = await actions.browserEvaluate({
+      session: "live-ff",
+      script: "'FF-HEAD-' + 'z'.repeat(204784) + '-FF-TAIL'",
+    });
+    expect(largeEval.data).toBe("FF-HEAD-" + "z".repeat(204784) + "-FF-TAIL");
+    expect((largeEval.data as string).length).toBe(204_800);
+
     // Destroy bp session -> ends BiDi session and closes ONLY bp's 2 tabs, leaving /user-tab open!
     await actions.sessionDestroy({ name: "live-ff" });
 
@@ -360,6 +368,62 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
 
     expect(remainingUrls).toEqual([`${baseUrl}/user-tab`]);
   }, 60_000);
+
+  it("returns a full 200 KB bp eval string via CLI + isolated BROWSERPLEX_DIR daemon on real-firefox without 64 KB pipe truncation", async () => {
+    const cliEntry = resolve("dist/cli/index.js");
+    if (!existsSync(cliEntry)) {
+      execFileSync(process.execPath, [resolve("node_modules/typescript/bin/tsc")], { stdio: "inherit" });
+    }
+    const daemonDir = await mkdtemp(join(tmpdir(), "bp-real-ff-cli-"));
+    const cliEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      BROWSERPLEX_DIR: daemonDir,
+      BROWSERPLEX_IDLE_MS: "0",
+    };
+    const runBp = (args: string[]) =>
+      new Promise<{ code: number; out: string; err: string }>((res) => {
+        execFile(
+          process.execPath,
+          [cliEntry, ...args],
+          { env: cliEnv, maxBuffer: 32 * 1024 * 1024 },
+          (e, so, se) =>
+            res({
+              code: (e as { code?: number } | null)?.code ?? 0,
+              out: (so || "").trim(),
+              err: (se || "").trim(),
+            }),
+        );
+      });
+
+    try {
+      const created = await runBp([
+        "session",
+        "create",
+        "cli-ff",
+        "--browser",
+        "real-firefox",
+        "--firefox-profile",
+        profileDir,
+      ]);
+      expect(created.code).toBe(0);
+
+      const expected = "CLI-FF-START-" + "q".repeat(204776) + "-CLI-FF-END";
+      expect(expected.length).toBe(204_800);
+      const evaluated = await runBp([
+        "eval",
+        "-s",
+        "cli-ff",
+        "'CLI-FF-START-' + 'q'.repeat(204776) + '-CLI-FF-END'",
+      ]);
+      expect(evaluated.code).toBe(0);
+      expect(evaluated.err).toBe("");
+      expect(JSON.parse(evaluated.out)).toBe(expected);
+    } finally {
+      await runBp(["session", "destroy", "cli-ff"]).catch(() => {});
+      await runBp(["daemon", "stop"]).catch(() => {});
+      await rm(daemonDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 90_000);
 
   it("gracefully quits ONLY the target profile on --relaunch and restores tabs via one-shot restore under default startup prefs", async () => {
     // Deliberately omit browser.startup.page = 3 so Firefox uses its default homepage startup (1)!

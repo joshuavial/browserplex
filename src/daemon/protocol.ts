@@ -62,8 +62,9 @@ export class LineDecoder {
       this.buffer = this.buffer.slice(nl + 1);
       // Cap EVERY completed line, not just the unterminated tail — a giant line
       // ending in \n must not bypass the limit.
-      if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) {
-        throw new Error(`message exceeds ${MAX_LINE_BYTES} bytes`);
+      const lineBytes = Buffer.byteLength(line, "utf8");
+      if (lineBytes > MAX_LINE_BYTES) {
+        throw new Error(`message exceeds ${MAX_LINE_BYTES} bytes (got ${lineBytes} bytes)`);
       }
       if (line.trim() === "") continue;
       out.push(line);
