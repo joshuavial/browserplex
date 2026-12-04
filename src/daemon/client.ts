@@ -7,6 +7,7 @@ import {
   BASE_DIR,
   SOCKET_PATH,
   LOG_PATH,
+  MAX_LINE_BYTES,
   LineDecoder,
   encodeMessage,
   type DaemonRequest,
@@ -172,7 +173,12 @@ export class DaemonClient {
       }
       this.pending.set(id, entry);
       try {
-        this.socket!.write(encodeMessage(req));
+        const encoded = encodeMessage(req);
+        const bytes = Buffer.byteLength(encoded, "utf8");
+        if (bytes > MAX_LINE_BYTES) {
+          throw new Error(`request exceeds ${MAX_LINE_BYTES} bytes (got ${bytes} bytes)`);
+        }
+        this.socket!.write(encoded);
       } catch (e) {
         if (entry.timer) clearTimeout(entry.timer);
         this.pending.delete(id);

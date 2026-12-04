@@ -13,6 +13,12 @@
   path so live OAuth callbacks or tokens from another session are not exposed in status output.
   Page-driving commands (`navigate`, `snapshot`, `eval`) continue to return the full URL.
 
+### Fixed
+- **Drain `bp` CLI stdout/stderr before exit:** piped `bp` output larger than the 64 KiB OS pipe
+  buffer (e.g. a 200 KB `bp eval` string) now flushes completely instead of truncating silently at
+  65,536 bytes, and daemon IPC requests/responses exceeding `MAX_LINE_BYTES` (16 MiB) fail loudly
+  with the byte count.
+
 ## [0.7.0] - 2026-11-12
 
 ### Added

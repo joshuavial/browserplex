@@ -22,6 +22,7 @@ import {
   SOCKET_PATH,
   PID_PATH,
   SOCKET_MODE,
+  MAX_LINE_BYTES,
   LineDecoder,
   encodeMessage,
   type DaemonRequest,
@@ -145,10 +146,11 @@ async function handleRequest(line: string): Promise<DaemonResponse> {
   }
 }
 
-/** Safely encode a response; if its `data` is non-serializable, degrade gracefully. */
+/** Safely encode a response; fail loudly with the byte count if it exceeds MAX_LINE_BYTES. */
 function safeEncode(res: DaemonResponse): string {
+  let encoded: string;
   try {
-    return encodeMessage(res);
+    encoded = encodeMessage(res);
   } catch {
     return encodeMessage({
       id: res.id,
@@ -156,6 +158,15 @@ function safeEncode(res: DaemonResponse): string {
       error: "response data was not JSON-serializable",
     });
   }
+  const bytes = Buffer.byteLength(encoded, "utf8");
+  if (bytes > MAX_LINE_BYTES) {
+    return encodeMessage({
+      id: res.id,
+      ok: false,
+      error: `response exceeds ${MAX_LINE_BYTES} bytes (got ${bytes} bytes)`,
+    });
+  }
+  return encoded;
 }
 
 function onConnection(socket: net.Socket): void {

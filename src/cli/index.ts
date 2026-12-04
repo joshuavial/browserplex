@@ -64,10 +64,68 @@ async function main(): Promise<number> {
   }
 }
 
+let stdoutError: NodeJS.ErrnoException | null = null;
+process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+  if (err.code !== "EPIPE") {
+    stdoutError ??= err;
+  }
+});
+process.stderr.on("error", () => {
+  // Ignore broken stderr pipe on exit path.
+});
+
+/**
+ * Drain queued writes on a stdio stream before calling `process.exit()`.
+ * Without this, piped output larger than the OS pipe buffer (64 KiB on macOS)
+ * is silently truncated at 65536 bytes when `process.exit(0)` runs.
+ */
+function flushStream(stream: NodeJS.WriteStream): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (stream.destroyed || !stream.writable) {
+      resolve();
+      return;
+    }
+    const onError = (err: NodeJS.ErrnoException) => {
+      cleanup();
+      if (err.code === "EPIPE") resolve();
+      else reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      resolve();
+    };
+    const cleanup = () => {
+      stream.off("error", onError);
+      stream.off("close", onClose);
+    };
+    stream.on("error", onError);
+    stream.on("close", onClose);
+    stream.write("", (err?: Error | null) => {
+      cleanup();
+      const errno = err as NodeJS.ErrnoException | null | undefined;
+      if (errno && errno.code !== "EPIPE") reject(errno);
+      else resolve();
+    });
+  });
+}
+
+async function flushAndExit(code: number): Promise<never> {
+  let exitCode = code;
+  try {
+    await flushStream(process.stdout);
+    if (stdoutError) throw stdoutError;
+  } catch (e) {
+    exitCode = 1;
+    console.error(`Error: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  await flushStream(process.stderr).catch(() => {});
+  process.exit(exitCode);
+}
+
 main().then(
-  (code) => process.exit(code),
+  (code) => flushAndExit(code),
   (e) => {
     console.error(`Error: ${e instanceof Error ? e.message : String(e)}`);
-    process.exit(1);
+    return flushAndExit(1);
   },
 );

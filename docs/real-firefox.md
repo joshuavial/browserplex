@@ -54,6 +54,21 @@ When `bp session destroy <name>` runs (or the daemon exits/reaps an idle session
 
 Because Firefox binds `--remote-debugging-port` for the lifetime of the browser process, **to disable the remote debugging port completely**, quit Firefox (`Cmd+Q`) and reopen Firefox normally without `--remote-debugging-port`.
 
+## Background Tabs & Infinite Scroll
+
+Because `bp` opens its tab in the background (`browsingContext.create` with `background: true`) and never activates the tab or window, the page sees `document.hidden === true` (`document.visibilityState === "hidden"`).
+
+Infinite-scroll feeds commonly stall in a hidden tab: Firefox throttles background timers, `requestAnimationFrame`, and `IntersectionObserver` delivery, and SPAs often pause feed loading while `document.hidden` is true. On X, `window.scrollBy` moved the scroll position without loading past the initial ~20 posts, and dispatching a synthetic `scroll` event loaded only one more page before stalling again.
+
+When reading an infinite-scroll page in `real-firefox`, use one of two approaches:
+
+1. **Dispatch synthetic `scroll` events from `bp eval`.** Move the viewport and notify scroll listeners explicitly:
+   ```bash
+   bp eval -s x-likes "window.scrollBy(0, 2000); window.dispatchEvent(new Event('scroll'))"
+   ```
+   This works on pages wired to plain `scroll` listeners, though feeds gated on `IntersectionObserver`, `requestAnimationFrame`, or `document.hidden` (such as X) may stop after at most one extra page.
+2. **Page the site's own API from `bp eval` with read-only `GET` requests.** Inspect `bp network -s <session> --json` to read the feed endpoint, query parameters, cursor field, and request headers the page itself sent, then call `fetch(..., { method: "GET", credentials: "include" })` from `bp eval` to walk subsequent cursors directly in the signed-in origin context. Keep those calls strictly read-only (`GET` only, bounded page count).
+
 ## Supported vs Unsupported Commands
 
 ### Supported Commands

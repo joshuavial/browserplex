@@ -14,7 +14,7 @@ let env: NodeJS.ProcessEnv;
 /** Run `bp` as a SEPARATE process in the isolated dir. */
 function bp(args: string[], input?: string): Promise<{ code: number; out: string; err: string }> {
   return new Promise((res) => {
-    const ch = execFile('node', [CLI, ...args], { env }, (e, so, se) =>
+    const ch = execFile('node', [CLI, ...args], { env, maxBuffer: 32 * 1024 * 1024 }, (e, so, se) =>
       res({ code: (e as { code?: number } | null)?.code ?? 0, out: (so || '').trim(), err: (se || '').trim() }),
     );
     if (input !== undefined) ch.stdin?.end(input);
@@ -116,6 +116,34 @@ describe('bp CLI e2e (separate processes, isolated daemon dir)', () => {
     const bad = await bp(['emulate-media', '--color-scheme', 'purple', '-s', 'app']);
     expect(bad.code).toBe(2);
     expect(bad.err).toMatch(/dark\|light\|no-preference\|system/);
+  }, 90_000);
+
+  it('returns a full 200 KB eval string without truncating at the 64 KB pipe buffer, and fails loudly above MAX_LINE_BYTES', async () => {
+    const script200k = "'HEAD-' + 'x'.repeat(204790) + '-TAIL'";
+    const expected = 'HEAD-' + 'x'.repeat(204790) + '-TAIL';
+    expect(expected.length).toBe(204_800);
+
+    const plain = await bp(['eval', '-s', 'app', script200k]);
+    expect(plain.code).toBe(0);
+    expect(plain.err).toBe('');
+    expect(JSON.parse(plain.out)).toBe(expected);
+
+    const asJson = await bp(['eval', '-s', 'app', '--json', script200k]);
+    expect(asJson.code).toBe(0);
+    const parsed = JSON.parse(asJson.out) as { ok: boolean; text: string; data: string };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.data).toBe(expected);
+    expect(JSON.parse(parsed.text)).toBe(expected);
+
+    // 9 MiB string encodes twice in DaemonResponse ({ text, data }) -> > 16 MiB MAX_LINE_BYTES.
+    const overLimit = await bp(['eval', '-s', 'app', "'y'.repeat(9 * 1024 * 1024)"]);
+    expect(overLimit.code).toBe(1);
+    expect(overLimit.err).toMatch(/response exceeds 16777216 bytes \(got \d+ bytes\)/);
+
+    // Daemon connection + session remain healthy after rejecting an oversized response.
+    const after = await bp(['eval', '-s', 'app', '1 + 1']);
+    expect(after.code).toBe(0);
+    expect(after.out).toBe('2');
   }, 90_000);
 
   it('reports daemon status and stops the daemon', async () => {
