@@ -94,6 +94,38 @@ describe('parseCommand: headless/headed flags (gh #1)', () => {
     expect(String(save.args.savePath)).toMatch(/out\.txt$/);
     expect(String(save.args.savePath).startsWith('/')).toBe(true);
   });
+
+  it('parses real-firefox options, create shorthand, text, and scroll commands', () => {
+    const create = parseCommand([
+      'create',
+      'x-likes',
+      '--browser',
+      'real-firefox',
+      '--remote-debugging-port',
+      '9222',
+      '--firefox-profile',
+      '/tmp/ff-prof',
+      '--relaunch',
+    ]);
+    expect(create.spec.tool).toBe('session_create');
+    expect(create.args).toMatchObject({
+      name: 'x-likes',
+      type: 'real-firefox',
+      remoteDebuggingPort: 9222,
+      firefoxProfile: '/tmp/ff-prof',
+      relaunch: true,
+    });
+
+    const textCmd = parseCommand(['text', '#feed', '-s', 'x-likes']);
+    expect(textCmd.spec.tool).toBe('browser_text');
+    expect(textCmd.args).toMatchObject({ session: 'x-likes', selector: '#feed' });
+
+    const scrollCmd = parseCommand(['scroll', 'down', '--amount', '800', '-s', 'x-likes']);
+    expect(scrollCmd.spec.tool).toBe('browser_scroll');
+    expect(scrollCmd.args).toMatchObject({ session: 'x-likes', direction: 'down', amount: 800 });
+
+    expect(() => parseCommand(['scroll', 'diagonal', '-s', 'x-likes'])).toThrow(/down\|up\|left\|right/);
+  });
 });
 
 describe('parseCommand: default browser', () => {

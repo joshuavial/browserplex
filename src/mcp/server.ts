@@ -53,8 +53,8 @@ server.tool(
   "Create a new named browser session",
   {
     name: z.string().describe("Unique name for this browser session"),
-    type: z.enum(["chromium", "firefox", "webkit", "camoufox", "electron", "tauri"]).optional().describe("Browser type: camoufox (stealth Firefox, default; override with $BROWSERPLEX_BROWSER), chromium, firefox, webkit (Safari), electron, or tauri (agent-backed Tauri app)"),
-    headless: z.boolean().optional().describe("Run headless. Default: true for browser types that support it (electron/tauri open real app windows regardless)"),
+    type: z.enum(["chromium", "firefox", "webkit", "camoufox", "electron", "tauri", "real-firefox"]).optional().describe("Browser type: camoufox (stealth Firefox, default; override with $BROWSERPLEX_BROWSER), chromium, firefox, webkit (Safari), electron, tauri (agent-backed Tauri app), or real-firefox (attach to user's installed Firefox over WebDriver BiDi on 127.0.0.1)"),
+    headless: z.boolean().optional().describe("Run headless. Default: true for browser types that support it (electron/tauri open real app windows; real-firefox attaches to running Firefox)"),
     headed: z.boolean().optional().describe("Open a visible browser window (opt-in; overrides the headless default for any browser type)"),
     browserArgs: z.array(z.string()).optional().describe("chromium only: raw process args, e.g. deterministic fake-media flags"),
     electronArgs: z.array(z.string()).optional().describe("electron only: args passed to the Electron launch (default ['.']), e.g. the path to the target app"),
@@ -66,7 +66,11 @@ server.tool(
     env: z.record(z.string()).optional().describe("electron/tauri: extra environment variables for the launched app"),
     windowTitle: z.string().optional().describe("tauri only: window title hint for native screenshot lookup"),
     windowOwner: z.string().optional().describe("tauri only: process/window owner hint for native screenshot lookup"),
-    startupTimeoutMs: z.number().optional().describe("tauri only: startup timeout waiting for automation hello"),
+    startupTimeoutMs: z.number().optional().describe("tauri/real-firefox: startup timeout in milliseconds"),
+    remoteDebuggingPort: z.number().optional().describe("real-firefox only: WebDriver BiDi port on 127.0.0.1 (auto-discovered from profile or 9222 when omitted)"),
+    firefoxProfile: z.string().optional().describe("real-firefox only: explicit Firefox profile directory"),
+    firefoxApp: z.string().optional().describe("real-firefox only: path to Firefox.app or firefox binary"),
+    relaunch: z.boolean().optional().describe("real-firefox only: quit and restart Firefox with --remote-debugging-port when running without it (restores session)"),
   },
   async (args) => wrap(() => actions.sessionCreate(args)),
 );
@@ -106,7 +110,7 @@ server.tool(
     name: z.string().describe("Name for the new browser session"),
     domain: z.string().describe("Domain to load storage from"),
     storageName: z.string().default("default").describe("Name of the stored session to load"),
-    type: z.enum(["chromium", "firefox", "webkit", "camoufox"]).optional().describe("Browser type (default camoufox, or $BROWSERPLEX_BROWSER)"),
+    type: z.enum(["chromium", "firefox", "webkit", "camoufox", "real-firefox"]).optional().describe("Browser type (default camoufox, or $BROWSERPLEX_BROWSER; real-firefox is rejected because it never imports/stores storage state)"),
     headless: z.boolean().optional().describe("Run headless. Default: true for all browser types"),
     headed: z.boolean().optional().describe("Open a visible browser window (opt-in; overrides the headless default)"),
   },
@@ -168,6 +172,17 @@ server.tool(
     session: z.string().describe("Session name"),
   },
   async (args) => wrap(() => actions.browserNavigateBack(args)),
+);
+
+server.tool(
+  "browser_text",
+  "Extract visible text from the page body or a specific element",
+  {
+    session: z.string().describe("Session name"),
+    selector: z.string().optional().describe("Element ref (@e1) or CSS selector (defaults to body)"),
+    timeout: z.number().default(5000).describe("Timeout in milliseconds"),
+  },
+  async (args) => wrap(() => actions.browserText(args)),
 );
 
 server.tool(
@@ -239,6 +254,21 @@ server.tool(
     timeout: z.number().default(5000).describe("Timeout in milliseconds"),
   },
   async (args) => wrap(() => actions.browserHover(args)),
+);
+
+server.tool(
+  "browser_scroll",
+  "Scroll the page or a scrollable element",
+  {
+    session: z.string().describe("Session name"),
+    direction: z.enum(["up", "down", "left", "right"]).default("down").describe("Scroll direction"),
+    amount: z.number().default(600).describe("Scroll distance in pixels"),
+    dx: z.number().optional().describe("Explicit horizontal scroll delta in pixels"),
+    dy: z.number().optional().describe("Explicit vertical scroll delta in pixels"),
+    selector: z.string().optional().describe("Optional ref (@e1) or CSS selector to scroll"),
+    timeout: z.number().default(5000).describe("Timeout in milliseconds"),
+  },
+  async (args) => wrap(() => actions.browserScroll(args)),
 );
 
 server.tool(

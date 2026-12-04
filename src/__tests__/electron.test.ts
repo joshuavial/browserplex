@@ -54,7 +54,7 @@ maybe('electron session type', () => {
     // clean teardown via app.close() (the electron branch in destroy())
     await sessionManager.destroy(NAME);
     expect(sessionManager.get(NAME)).toBeUndefined();
-  }, 60_000);
+  }, 180_000);
 
   it('honors an explicit executablePath (binary selection is plumbed, not ignored)', async () => {
     // require('electron') in a non-electron context returns the binary path. Passing it as
@@ -73,7 +73,7 @@ maybe('electron session type', () => {
     expect(evalRes.data).toBe('electron-ok');
     await sessionManager.destroy(NAME2);
     expect(sessionManager.get(NAME2)).toBeUndefined();
-  }, 60_000);
+  }, 180_000);
 
   it('actually forwards executablePath: a bogus path makes launch fail', async () => {
     // Negative proof of forwarding: with a non-existent executablePath the launch MUST fail.

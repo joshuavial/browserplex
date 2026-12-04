@@ -47,9 +47,22 @@ function tauriSession(s: BrowserSession) {
   return s.type === "tauri" ? s.tauri : undefined;
 }
 
+function realFirefoxSession(s: BrowserSession) {
+  return s.type === "real-firefox" ? s.realFirefox : undefined;
+}
+
+function rejectRealFirefoxFrame(frame: string[] | undefined): void {
+  if (frame && frame.length > 0) {
+    throw new Error("iframe --frame scoping is not supported for real-firefox sessions");
+  }
+}
+
 function requirePageBacked(s: BrowserSession, action: string): void {
   if (s.type === "tauri") {
     throw new Error(`${action} is not supported for tauri sessions`);
+  }
+  if (s.type === "real-firefox") {
+    throw new Error(`${action} is not supported for real-firefox sessions`);
   }
 }
 
@@ -152,11 +165,17 @@ export async function sessionCreate(args: {
   windowTitle?: string;
   windowOwner?: string;
   startupTimeoutMs?: number;
+  // real-firefox attachment options
+  remoteDebuggingPort?: number;
+  firefoxProfile?: string;
+  firefoxApp?: string;
+  relaunch?: boolean;
+  wsUrl?: string;
 }): Promise<ActionResult> {
   const browserType = args.type ?? defaultBrowserType();
   // All browser types default to headless; `headed` (or headless:false) opts into a visible window.
-  // Electron always opens a real window regardless.
-  const useHeadless = browserType === "electron" ? false : resolveHeadless(args);
+  // Electron always opens a real window regardless; real-firefox attaches to a running Firefox.
+  const useHeadless = browserType === "electron" || browserType === "real-firefox" ? false : resolveHeadless(args);
   const launch =
     browserType === "chromium"
       ? { args: args.browserArgs }
@@ -173,8 +192,23 @@ export async function sessionCreate(args: {
           windowOwner: args.windowOwner,
           startupTimeoutMs: args.startupTimeoutMs,
         }
+      : browserType === "real-firefox"
+      ? {
+          port: args.remoteDebuggingPort,
+          profileDir: args.firefoxProfile,
+          firefoxApp: args.firefoxApp,
+          relaunch: args.relaunch,
+          wsUrl: args.wsUrl,
+          startupTimeoutMs: args.startupTimeoutMs,
+        }
       : undefined;
-  await sessionManager.create(args.name, browserType, useHeadless, launch);
+  const created = await sessionManager.create(args.name, browserType, useHeadless, launch);
+  if (browserType === "real-firefox" && created.realFirefox) {
+    return {
+      text: `Created real-firefox session '${args.name}' (attached to ${created.realFirefox.wsUrl})`,
+      data: { name: args.name, type: browserType, wsUrl: created.realFirefox.wsUrl },
+    };
+  }
   return { text: `Created ${browserType} session '${args.name}'${useHeadless ? "" : " (headed)"}` };
 }
 
@@ -211,6 +245,11 @@ export async function storageSave(args: {
   name?: string;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
+  if (s.type === "real-firefox") {
+    throw new Error(
+      "storage_save is not supported for real-firefox sessions (real-firefox never exports or stores cookies, storage state, or credentials)",
+    );
+  }
   requirePageBacked(s, "storage_save");
   const storageName = args.name ?? "default";
   await storageManager.save(s.context, args.domain, storageName);
@@ -228,6 +267,11 @@ export async function storageLoad(args: {
   const browserType = args.type ?? defaultBrowserType();
   if (browserType === "tauri") {
     throw new Error("storage_load is not supported for tauri sessions");
+  }
+  if (browserType === "real-firefox") {
+    throw new Error(
+      "storage_load is not supported for real-firefox sessions (real-firefox never imports or stores cookies, storage state, or credentials)",
+    );
   }
   const storage = args.storageName ?? "default";
   const storageState = await storageManager.load(args.domain, storage);
@@ -273,6 +317,12 @@ export async function storageUnlock(args: { domain: string }): Promise<ActionRes
 
 export async function browserNavigate(args: { session: string; url: string }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    await rf.navigate(args.url);
+    s.refMap = {};
+    return { text: `Navigated to ${args.url}` };
+  }
   requirePageBacked(s, "browser_navigate");
   await s.page.goto(args.url, { waitUntil: "domcontentloaded" });
   return { text: `Navigated to ${args.url}` };
@@ -280,9 +330,64 @@ export async function browserNavigate(args: { session: string; url: string }): P
 
 export async function browserNavigateBack(args: { session: string }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    const { url } = await rf.navigateBack();
+    s.refMap = {};
+    return { text: `Navigated back to ${url}` };
+  }
   requirePageBacked(s, "browser_navigate_back");
   await s.page.goBack();
   return { text: `Navigated back to ${s.page.url()}` };
+}
+
+export async function browserText(args: {
+  session: string;
+  selector?: string;
+  timeout?: number;
+  frame?: string | string[];
+}): Promise<ActionResult> {
+  const s = sessionManager.getOrThrow(args.session);
+  const t = args.timeout ?? 5000;
+  const frame = normalizeFrame(args.frame);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    rejectRealFirefoxFrame(frame);
+    const res = await rf.getText(args.selector, s.refMap, t);
+    return {
+      text: res.text,
+      data: { title: res.title, url: res.url, text: res.text },
+    };
+  }
+  const tauri = tauriSession(s);
+  if (tauri) {
+    if (frame) {
+      throw new Error("iframe --frame scoping is not supported for tauri sessions");
+    }
+    const expr = args.selector
+      ? `(() => { const el = document.querySelector(${JSON.stringify(args.selector)}); if (!el) throw new Error("Selector not found"); return { title: document.title, url: location.href, text: (el.innerText || el.textContent || "").trim() }; })()`
+      : `({ title: document.title, url: location.href, text: document.body ? (document.body.innerText || "").trim() : "" })`;
+    const res = (await tauri.command({ command: "eval", expression: expr, timeoutMs: t })) as {
+      title?: string;
+      url?: string;
+      text?: string;
+    };
+    const text = res.text ?? "";
+    return { text, data: { title: res.title ?? "", url: res.url ?? "", text } };
+  }
+  const title = await s.page.title();
+  const url = s.page.url();
+  if (args.selector) {
+    const locator = getLocator(s, args.selector, frame);
+    const text = await withFriendlyError(args.selector, async () => {
+      await locator.waitFor({ state: "attached", timeout: t });
+      return (await locator.innerText({ timeout: t })).trim();
+    });
+    return { text, data: { title, url, text } };
+  }
+  const root = frame ? getSnapshotRoot(s, frame) : s.page.locator("body");
+  const text = (await root.innerText({ timeout: t }).catch(() => "")).trim();
+  return { text, data: { title, url, text } };
 }
 
 export async function browserSnapshot(args: {
@@ -294,6 +399,27 @@ export async function browserSnapshot(args: {
   frame?: string | string[];
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
+  const frame = normalizeFrame(args.frame);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    rejectRealFirefoxFrame(frame);
+    const snapshot = await rf.snapshot({
+      interactive: args.interactive ?? false,
+      compact: args.compact ?? false,
+      maxDepth: args.maxDepth,
+      selector: args.selector,
+    });
+    s.refMap = snapshot.refs;
+    const stats = getSnapshotStats(snapshot.tree, snapshot.refs);
+    return {
+      text:
+        `Page: ${snapshot.title}\nURL: ${snapshot.url}\n` +
+        `Stats: ${stats.refs} refs, ${stats.interactive} interactive, ~${stats.tokens} tokens\n\n` +
+        `${snapshot.tree}\n\n` +
+        `Use refs like @e1, @e2 with browser_click, browser_type, etc.`,
+      data: { title: snapshot.title, url: snapshot.url, stats },
+    };
+  }
   const tauri = tauriSession(s);
   if (tauri) {
     const result = await tauri.command({
@@ -313,7 +439,6 @@ export async function browserSnapshot(args: {
   }
   const title = await s.page.title();
   const url = s.page.url();
-  const frame = normalizeFrame(args.frame);
 
   // When --frame is set, the snapshot is scoped to the (possibly nested)
   // iframe chain. Refs generated here are NOT compatible with main-frame
@@ -371,7 +496,10 @@ export async function browserTakeScreenshot(args: {
       image: { base64, mimeType: "image/png" },
     };
   }
-  const rawBuffer = await s.page.screenshot({ fullPage: args.fullPage ?? false });
+  const rf = realFirefoxSession(s);
+  const rawBuffer = rf
+    ? await rf.screenshot({ fullPage: args.fullPage ?? false })
+    : await s.page.screenshot({ fullPage: args.fullPage ?? false });
 
   if (args.savePath) {
     await fs.writeFile(args.savePath, rawBuffer);
@@ -417,12 +545,18 @@ export async function browserClick(args: {
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
   const t = args.timeout ?? 5000;
+  const frame = normalizeFrame(args.frame);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    rejectRealFirefoxFrame(frame);
+    await rf.click(args.selector, s.refMap, t);
+    return { text: `Clicked '${args.selector}'` };
+  }
   const tauri = tauriSession(s);
   if (tauri) {
     await tauri.command({ command: "click", selector: args.selector, timeoutMs: t });
     return { text: `Clicked '${args.selector}'` };
   }
-  const frame = normalizeFrame(args.frame);
   const locator = getLocator(s, args.selector, frame);
   await withFriendlyError(args.selector, () => retryAfterEscape(s, () => locator.click({ timeout: t })));
   return { text: `Clicked '${args.selector}'${frameNote(frame)}` };
@@ -438,6 +572,13 @@ export async function browserType(args: {
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
   const t = args.timeout ?? 5000;
+  const frame = normalizeFrame(args.frame);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    rejectRealFirefoxFrame(frame);
+    await rf.type(args.selector, args.text, Boolean(args.submit), s.refMap, t);
+    return { text: `Typed into '${args.selector}'${args.submit ? " and submitted" : ""}` };
+  }
   const tauri = tauriSession(s);
   if (tauri) {
     await tauri.command({ command: "type", selector: args.selector, text: args.text, timeoutMs: t });
@@ -446,7 +587,6 @@ export async function browserType(args: {
     }
     return { text: `Typed into '${args.selector}'${args.submit ? " and submitted" : ""}` };
   }
-  const frame = normalizeFrame(args.frame);
   const locator = getLocator(s, args.selector, frame);
   await withFriendlyError(args.selector, async () => {
     await retryAfterEscape(s, () => setFormControlValue(locator, args.text, t));
@@ -461,6 +601,11 @@ export async function browserType(args: {
 
 export async function browserPressKey(args: { session: string; key: string }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    await rf.pressKey(args.key);
+    return { text: `Pressed '${args.key}'` };
+  }
   requirePageBacked(s, "browser_press_key");
   // keyboard.press dispatches at the page level, not at an element — so it
   // operates on whichever element currently has focus (which can be inside
@@ -478,12 +623,77 @@ export async function browserHover(args: {
   frame?: string | string[];
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  requirePageBacked(s, "browser_hover");
   const t = args.timeout ?? 5000;
   const frame = normalizeFrame(args.frame);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    rejectRealFirefoxFrame(frame);
+    await rf.hover(args.selector, s.refMap, t);
+    return { text: `Hovering over '${args.selector}'` };
+  }
+  requirePageBacked(s, "browser_hover");
   const locator = getLocator(s, args.selector, frame);
   await withFriendlyError(args.selector, () => locator.hover({ timeout: t }));
   return { text: `Hovering over '${args.selector}'${frame ? ` (in iframe ${frame.join(" >> ")})` : ""}` };
+}
+
+const SCROLL_DIRECTIONS = ["up", "down", "left", "right"] as const;
+export type ScrollDirection = (typeof SCROLL_DIRECTIONS)[number];
+
+export async function browserScroll(args: {
+  session: string;
+  direction?: string;
+  amount?: number;
+  dx?: number;
+  dy?: number;
+  selector?: string;
+  timeout?: number;
+  frame?: string | string[];
+}): Promise<ActionResult> {
+  const s = sessionManager.getOrThrow(args.session);
+  const dir = (args.direction ?? "down") as ScrollDirection;
+  if (!SCROLL_DIRECTIONS.includes(dir)) {
+    throw new Error(`direction must be one of ${SCROLL_DIRECTIONS.join("|")}, got: ${args.direction}`);
+  }
+  const amount = args.amount ?? 600;
+  const t = args.timeout ?? 5000;
+  const frame = normalizeFrame(args.frame);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    rejectRealFirefoxFrame(frame);
+    const res = await rf.scroll({
+      direction: dir,
+      amount,
+      dx: args.dx,
+      dy: args.dy,
+      selector: args.selector,
+      refMap: s.refMap,
+      timeoutMs: t,
+    });
+    return {
+      text: `Scrolled (${res.deltaX}, ${res.deltaY}) to (${res.scrollX}, ${res.scrollY})`,
+      data: res,
+    };
+  }
+  requirePageBacked(s, "browser_scroll");
+  let deltaX = args.dx ?? 0;
+  let deltaY = args.dy ?? 0;
+  if (args.dx === undefined && args.dy === undefined) {
+    if (dir === "down") deltaY = amount;
+    else if (dir === "up") deltaY = -amount;
+    else if (dir === "right") deltaX = amount;
+    else if (dir === "left") deltaX = -amount;
+  }
+  if (args.selector) {
+    const locator = getLocator(s, args.selector, frame);
+    await withFriendlyError(args.selector, () => locator.hover({ timeout: t }));
+  }
+  await s.page.mouse.wheel(deltaX, deltaY);
+  const pos = await s.page.evaluate(() => ({ scrollX: window.scrollX, scrollY: window.scrollY }));
+  return {
+    text: `Scrolled (${deltaX}, ${deltaY}) to (${pos.scrollX}, ${pos.scrollY})${frameNote(frame)}`,
+    data: { deltaX, deltaY, scrollX: pos.scrollX, scrollY: pos.scrollY },
+  };
 }
 
 export async function browserDrag(args: {
@@ -556,12 +766,20 @@ export async function browserFillForm(args: {
   frame?: string | string[];
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  requirePageBacked(s, "browser_fill_form");
   const t = args.timeout ?? 5000;
+  const frame = normalizeFrame(args.frame);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    rejectRealFirefoxFrame(frame);
+    for (const field of args.fields) {
+      await rf.type(field.selector, field.value, false, s.refMap, t);
+    }
+    return { text: `Filled ${args.fields.length} form field(s)` };
+  }
+  requirePageBacked(s, "browser_fill_form");
   // All fields share the same iframe scope — typical for multi-field forms
   // inside one Stripe Elements iframe or one embedded checkout. For a cross-
   // frame fill, call browser_fill_form once per frame.
-  const frame = normalizeFrame(args.frame);
   for (const field of args.fields) {
     const locator = getLocator(s, field.selector, frame);
     await retryAfterEscape(s, () => setFormControlValue(locator, field.value, t));
@@ -602,6 +820,20 @@ export async function browserWaitFor(args: {
   const s = sessionManager.getOrThrow(args.session);
   const waitState = args.state ?? "visible";
   const t = args.timeout ?? 30000;
+  const frame = normalizeFrame(args.frame);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    rejectRealFirefoxFrame(frame);
+    await rf.waitFor({
+      selector: args.selector,
+      state: waitState,
+      refMap: s.refMap,
+      timeoutMs: t,
+    });
+    return {
+      text: args.selector ? `Element '${args.selector}' is ${waitState}` : "Page load complete",
+    };
+  }
   const tauri = tauriSession(s);
   if (tauri) {
     if (!args.selector) {
@@ -613,7 +845,6 @@ export async function browserWaitFor(args: {
     await tauri.command({ command: "waitFor", selector: args.selector, timeoutMs: t });
     return { text: `Element '${args.selector}' is ${waitState}` };
   }
-  const frame = normalizeFrame(args.frame);
   return withFriendlyError(args.selector ?? "page", async () => {
     if (args.selector) {
       const locator = getLocator(s, args.selector, frame);
@@ -627,6 +858,11 @@ export async function browserWaitFor(args: {
 
 export async function browserEvaluate(args: { session: string; script: string }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    const result = await rf.evaluate(args.script);
+    return { text: JSON.stringify(result, null, 2) as string, data: result };
+  }
   const tauri = tauriSession(s);
   if (tauri) {
     const result = await tauri.command({ command: "eval", expression: args.script, timeoutMs: 5000 });
@@ -689,7 +925,9 @@ export async function browserConsoleMessages(args: {
   clear?: boolean;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  requirePageBacked(s, "browser_console_messages");
+  if (s.type === "tauri") {
+    throw new Error("browser_console_messages is not supported for tauri sessions");
+  }
   const messages = [...s.consoleMessages];
   if (args.clear) {
     s.consoleMessages.length = 0;
@@ -706,7 +944,9 @@ export async function browserNetworkRequests(args: {
   clear?: boolean;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  requirePageBacked(s, "browser_network_requests");
+  if (s.type === "tauri") {
+    throw new Error("browser_network_requests is not supported for tauri sessions");
+  }
   const requests = [...s.networkRequests];
   if (args.clear) {
     s.networkRequests.length = 0;
@@ -779,6 +1019,14 @@ export async function browserTabs(args: {
   url?: string;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
+  const rf = realFirefoxSession(s);
+  if (rf) {
+    const res = await rf.tabs({ action: args.action, index: args.index, url: args.url });
+    if (args.action && args.action !== "list") {
+      s.refMap = {};
+    }
+    return res;
+  }
   requirePageBacked(s, "browser_tabs");
   const pages = s.context.pages();
   const act = args.action ?? "list";

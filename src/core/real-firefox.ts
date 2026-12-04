@@ -1,0 +1,1669 @@
+import { execFile, spawn } from "node:child_process";
+import { promises as fs } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { parseRef } from "./snapshot.js";
+import type { ConsoleMessage, NetworkRequest, RefMap } from "./types.js";
+
+export const DEFAULT_FIREFOX_APP_MAC = "/Applications/Firefox.app";
+export const DEFAULT_BIDI_PORT = 9222;
+const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
+
+export interface RealFirefoxLaunchOptions {
+  /** Session name (used in actionable error hints). */
+  sessionName?: string;
+  /** Explicit WebDriver BiDi port on 127.0.0.1 (e.g. 9222). */
+  port?: number;
+  /** Explicit ws://127.0.0.1:<port>/session URL (primarily for tests). */
+  wsUrl?: string;
+  /** Explicit Firefox profile directory to inspect for WebDriverBiDiServer.json. */
+  profileDir?: string;
+  /**
+   * Quit and restart Firefox with --remote-debugging-port when Firefox is running without it
+   * (or start it when not running). NEVER happens unless explicitly true.
+   */
+  relaunch?: boolean;
+  /** Override path to Firefox.app or firefox binary for process detection / --relaunch. */
+  firefoxApp?: string;
+  /** Startup / relaunch wait budget in milliseconds. */
+  startupTimeoutMs?: number;
+}
+
+export interface RealFirefoxDeps {
+  /** Override Firefox root directory containing profiles.ini (for tests). */
+  firefoxProfilesRoot?: string;
+  /** Return PIDs of running user Firefox main processes (no args/env read). */
+  findRunningFirefoxPids?: (firefoxApp: string) => Promise<number[]>;
+  /** Signal a running Firefox PID with SIGTERM. */
+  terminatePid?: (pid: number) => void;
+  /** Check whether a PID is still alive. */
+  isPidAlive?: (pid: number) => boolean;
+  /** Start Firefox inactive in the background with --remote-debugging-port <port>. */
+  startFirefoxBackground?: (firefoxApp: string, port: number, profileDir?: string) => Promise<void>;
+}
+
+export interface RealFirefoxSnapshotResult {
+  title: string;
+  url: string;
+  tree: string;
+  refs: RefMap;
+}
+
+export interface RealFirefoxScrollOptions {
+  direction?: "up" | "down" | "left" | "right";
+  dx?: number;
+  dy?: number;
+  amount?: number;
+  selector?: string;
+  refMap?: RefMap;
+  timeoutMs?: number;
+}
+
+export interface RealFirefoxTabInfo {
+  index: number;
+  context: string;
+  url: string;
+  owned: boolean;
+  active: boolean;
+}
+
+export interface RealFirefoxSession {
+  kind: "real-firefox";
+  wsUrl: string;
+  sessionId: string;
+  currentUrl: () => string;
+  currentContext: () => string;
+  ownedContexts: () => ReadonlySet<string>;
+  send(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>>;
+  navigate(url: string): Promise<{ url: string }>;
+  navigateBack(): Promise<{ url: string }>;
+  getText(selector?: string, refMap?: RefMap, timeoutMs?: number): Promise<{ title: string; url: string; text: string }>;
+  snapshot(options?: {
+    interactive?: boolean;
+    compact?: boolean;
+    maxDepth?: number;
+    selector?: string;
+  }): Promise<RealFirefoxSnapshotResult>;
+  evaluate(script: string): Promise<unknown>;
+  click(selector: string, refMap: RefMap, timeoutMs?: number): Promise<void>;
+  type(selector: string, text: string, submit: boolean, refMap: RefMap, timeoutMs?: number): Promise<void>;
+  pressKey(key: string): Promise<void>;
+  hover(selector: string, refMap: RefMap, timeoutMs?: number): Promise<void>;
+  scroll(options?: RealFirefoxScrollOptions): Promise<{ deltaX: number; deltaY: number; scrollX: number; scrollY: number }>;
+  waitFor(options: {
+    selector?: string;
+    state?: "attached" | "detached" | "visible" | "hidden";
+    refMap?: RefMap;
+    timeoutMs?: number;
+  }): Promise<void>;
+  screenshot(options?: { fullPage?: boolean }): Promise<Buffer>;
+  tabs(options?: {
+    action?: "list" | "new" | "switch" | "close";
+    index?: number;
+    url?: string;
+  }): Promise<{ text: string; data?: RealFirefoxTabInfo[] }>;
+  close(): Promise<void>;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Validate that a WebDriver BiDi WebSocket URL targets 127.0.0.1 exclusively.
+ * Rejects non-127.0.0.1 hosts (including 0.0.0.0, ::1, localhost, or remote hosts).
+ */
+export function validateLoopbackWsUrl(wsUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(wsUrl);
+  } catch {
+    throw new Error(`Invalid WebDriver BiDi WebSocket URL: ${wsUrl}`);
+  }
+  if (parsed.protocol !== "ws:") {
+    throw new Error(`real-firefox connects only over ws:// on 127.0.0.1 (got protocol '${parsed.protocol}')`);
+  }
+  if (parsed.hostname !== "127.0.0.1") {
+    throw new Error(`real-firefox connects only to 127.0.0.1 (got host '${parsed.hostname}')`);
+  }
+  const port = Number(parsed.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`real-firefox requires a valid TCP port 1-65535 on 127.0.0.1 (got '${parsed.port}')`);
+  }
+  if (!parsed.pathname || parsed.pathname === "/") {
+    parsed.pathname = "/session";
+  }
+  return parsed.toString();
+}
+
+export function buildLoopbackWsUrl(port: number, wsPath = "/session"): string {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`remoteDebuggingPort must be an integer between 1 and 65535 (got ${String(port)})`);
+  }
+  const normalizedPath = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
+  return validateLoopbackWsUrl(`ws://127.0.0.1:${port}${normalizedPath}`);
+}
+
+function defaultFirefoxProfilesRoot(): string {
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Application Support", "Firefox");
+  }
+  return path.join(os.homedir(), ".mozilla", "firefox");
+}
+
+/** Parse Firefox profiles.ini to locate profile directories without reading any profile secrets. */
+export function parseProfilesIni(iniContent: string, rootDir: string): string[] {
+  const dirs: string[] = [];
+  let currentPath: string | undefined;
+  let isRelative = true;
+
+  const flush = () => {
+    if (currentPath) {
+      const resolved = isRelative ? path.resolve(rootDir, currentPath) : path.resolve(currentPath);
+      if (!dirs.includes(resolved)) dirs.push(resolved);
+    }
+    currentPath = undefined;
+    isRelative = true;
+  };
+
+  for (const rawLine of iniContent.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(";") || line.startsWith("#")) continue;
+    if (line.startsWith("[") && line.endsWith("]")) {
+      flush();
+      continue;
+    }
+    const eq = line.indexOf("=");
+    if (eq < 0) continue;
+    const key = line.slice(0, eq).trim().toLowerCase();
+    const val = line.slice(eq + 1).trim();
+    if (key === "path") currentPath = val;
+    else if (key === "isrelative") isRelative = val !== "0";
+  }
+  flush();
+  return dirs;
+}
+
+async function readProfileBidiEndpoint(profileDir: string): Promise<{ wsUrl: string; mtimeMs: number; locked: boolean } | null> {
+  const locked = await fs
+    .lstat(path.join(profileDir, ".parentlock"))
+    .then(() => true)
+    .catch(() =>
+      fs
+        .lstat(path.join(profileDir, "lock"))
+        .then(() => true)
+        .catch(() => false),
+    );
+
+  // Firefox 141+ writes WebDriverBiDiServer.json: { "ws_host": "127.0.0.1", "ws_port": 9222 }
+  const bidiJsonPath = path.join(profileDir, "WebDriverBiDiServer.json");
+  try {
+    const [raw, st] = await Promise.all([fs.readFile(bidiJsonPath, "utf8"), fs.stat(bidiJsonPath)]);
+    const parsed = JSON.parse(raw) as { ws_host?: unknown; ws_port?: unknown };
+    const host = typeof parsed.ws_host === "string" ? parsed.ws_host : "127.0.0.1";
+    if (host !== "127.0.0.1") {
+      throw new Error(
+        `Firefox profile '${profileDir}' exposed WebDriver BiDi on '${host}', not 127.0.0.1. Refusing non-loopback connection.`,
+      );
+    }
+    const port = Number(parsed.ws_port);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return { wsUrl: buildLoopbackWsUrl(port, "/session"), mtimeMs: st.mtimeMs, locked };
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("Refusing non-loopback")) {
+      throw err;
+    }
+    // File absent or unreadable; try legacy DevToolsActivePort below.
+  }
+
+  // Legacy fallback: DevToolsActivePort (line 1 = port, line 2 = path)
+  const devToolsPath = path.join(profileDir, "DevToolsActivePort");
+  try {
+    const [raw, st] = await Promise.all([fs.readFile(devToolsPath, "utf8"), fs.stat(devToolsPath)]);
+    const lines = raw.trim().split(/\r?\n/);
+    const port = Number(lines[0]);
+    const wsPath = lines[1]?.trim() || "/session";
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return { wsUrl: buildLoopbackWsUrl(port, wsPath), mtimeMs: st.mtimeMs, locked };
+    }
+  } catch {
+    // Ignore absent file
+  }
+
+  return null;
+}
+
+/**
+ * Discover candidate loopback BiDi WebSocket URLs from an explicit option, a Firefox profile,
+ * or Firefox's profiles.ini directory.
+ */
+export async function discoverBidiWsUrls(
+  options: Pick<RealFirefoxLaunchOptions, "wsUrl" | "port" | "profileDir">,
+  profilesRoot: string = defaultFirefoxProfilesRoot(),
+): Promise<string[]> {
+  if (options.wsUrl) {
+    return [validateLoopbackWsUrl(options.wsUrl)];
+  }
+  if (options.port !== undefined) {
+    return [buildLoopbackWsUrl(options.port, "/session")];
+  }
+
+  const candidates: Array<{ wsUrl: string; mtimeMs: number; locked: boolean }> = [];
+  if (options.profileDir) {
+    const found = await readProfileBidiEndpoint(path.resolve(options.profileDir));
+    if (found) candidates.push(found);
+    // When an explicit profileDir is passed (e.g. a throwaway test profile), do NOT fall back
+    // to another profile's port or default 9222, which could attach to the wrong Firefox!
+    return candidates.map((c) => c.wsUrl);
+  }
+
+  let profileDirs: string[] = [];
+  try {
+    const ini = await fs.readFile(path.join(profilesRoot, "profiles.ini"), "utf8");
+    profileDirs = parseProfilesIni(ini, profilesRoot);
+  } catch {
+    // profiles.ini may not exist
+  }
+  try {
+    const profilesSubdir = path.join(profilesRoot, "Profiles");
+    const entries = await fs.readdir(profilesSubdir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        const full = path.resolve(profilesSubdir, entry.name);
+        if (!profileDirs.includes(full)) profileDirs.push(full);
+      }
+    }
+  } catch {
+    // Profiles subdir may not exist
+  }
+
+  for (const dir of profileDirs) {
+    const found = await readProfileBidiEndpoint(dir);
+    if (found) candidates.push(found);
+  }
+
+  // Prefer locked (currently open) profiles first, then newest server file.
+  candidates.sort((a, b) => {
+    if (a.locked !== b.locked) return a.locked ? -1 : 1;
+    return b.mtimeMs - a.mtimeMs;
+  });
+
+  const urls: string[] = [];
+  for (const c of candidates) {
+    if (!urls.includes(c.wsUrl)) urls.push(c.wsUrl);
+  }
+  const fallback = buildLoopbackWsUrl(DEFAULT_BIDI_PORT, "/session");
+  if (!urls.includes(fallback)) urls.push(fallback);
+  return urls;
+}
+
+/**
+ * Inspect running processes using ONLY `ps -axo pid=,ppid=,comm=` (never reads args or env)
+ * to detect the main Firefox application process without matching Playwright/Camoufox binaries.
+ */
+export async function defaultFindRunningFirefoxPids(firefoxApp: string): Promise<number[]> {
+  const expectedBinary = firefoxApp.endsWith(".app")
+    ? path.join(firefoxApp, "Contents", "MacOS", "firefox")
+    : firefoxApp;
+
+  const stdout = await new Promise<string>((resolve, reject) => {
+    execFile("ps", ["-axo", "pid=,ppid=,comm="], { maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
+      if (err) return reject(err);
+      resolve(out);
+    });
+  });
+
+  const matched: Array<{ pid: number; ppid: number }> = [];
+  for (const rawLine of stdout.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const match = /^(\d+)\s+(\d+)\s+(.+)$/.exec(trimmed);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const ppid = Number(match[2]);
+    const comm = match[3].trim();
+    if (comm === expectedBinary || (process.platform !== "darwin" && path.basename(comm) === "firefox")) {
+      matched.push({ pid, ppid });
+    }
+  }
+
+  const pidSet = new Set(matched.map((m) => m.pid));
+  return matched.filter((m) => !pidSet.has(m.ppid)).map((m) => m.pid);
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function defaultStartFirefoxBackground(firefoxApp: string, port: number, profileDir?: string): Promise<void> {
+  const ffArgs = ["--remote-debugging-port", String(port)];
+  if (profileDir) {
+    ffArgs.push("-profile", path.resolve(profileDir), "-no-remote");
+  }
+  if (process.platform === "darwin" && firefoxApp.endsWith(".app")) {
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn("open", ["-g", "-a", firefoxApp, "--args", ...ffArgs], {
+        stdio: "ignore",
+      });
+      child.once("error", reject);
+      child.once("exit", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`open -g -a ${firefoxApp} exited with code ${String(code)}`));
+      });
+    });
+    return;
+  }
+
+  const child = spawn(firefoxApp, ffArgs, {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+}
+
+// ---- WebDriver BiDi RemoteValue deserialization ----
+
+export function deserializeBidiValue(remote: unknown): unknown {
+  if (!remote || typeof remote !== "object") return remote;
+  const r = remote as { type?: string; value?: unknown };
+  switch (r.type) {
+    case "undefined":
+      return undefined;
+    case "null":
+      return null;
+    case "boolean":
+    case "string":
+      return r.value;
+    case "number": {
+      if (r.value === "NaN") return null;
+      if (r.value === "-0") return 0;
+      if (r.value === "Infinity") return Infinity;
+      if (r.value === "-Infinity") return -Infinity;
+      return r.value;
+    }
+    case "bigint":
+      return `${String(r.value)}n`;
+    case "date":
+      return r.value;
+    case "regexp": {
+      const rx = r.value as { pattern?: string; flags?: string } | undefined;
+      return `/${rx?.pattern ?? ""}/${rx?.flags ?? ""}`;
+    }
+    case "array":
+    case "set": {
+      if (!Array.isArray(r.value)) return [];
+      return r.value.map((item) => deserializeBidiValue(item));
+    }
+    case "object":
+    case "map": {
+      if (!Array.isArray(r.value)) return {};
+      const out: Record<string, unknown> = {};
+      for (const entry of r.value as unknown[]) {
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const rawKey = entry[0];
+        const key = typeof rawKey === "string" ? rawKey : String(deserializeBidiValue(rawKey));
+        const val = deserializeBidiValue(entry[1]);
+        if (val !== undefined) {
+          out[key] = val;
+        }
+      }
+      return out;
+    }
+    case "node": {
+      const nodeVal = r.value as { localName?: string; nodeType?: number; nodeValue?: string } | undefined;
+      return nodeVal?.localName ? `<${nodeVal.localName}>` : "[DOMNode]";
+    }
+    default:
+      return `[${r.type ?? "RemoteObject"}]`;
+  }
+}
+
+// ---- WebDriver BiDi key mapping ----
+
+const BIDI_SPECIAL_KEYS: Record<string, string> = {
+  Backspace: "\uE003",
+  Tab: "\uE004",
+  Clear: "\uE005",
+  Return: "\uE006",
+  Enter: "\uE007",
+  Shift: "\uE008",
+  ShiftLeft: "\uE008",
+  Control: "\uE009",
+  ControlLeft: "\uE009",
+  Alt: "\uE00A",
+  AltLeft: "\uE00A",
+  Pause: "\uE00B",
+  Escape: "\uE00C",
+  Space: " ",
+  PageUp: "\uE00E",
+  PageDown: "\uE00F",
+  End: "\uE010",
+  Home: "\uE011",
+  ArrowLeft: "\uE012",
+  Left: "\uE012",
+  ArrowUp: "\uE013",
+  Up: "\uE013",
+  ArrowRight: "\uE014",
+  Right: "\uE014",
+  ArrowDown: "\uE015",
+  Down: "\uE015",
+  Insert: "\uE016",
+  Delete: "\uE017",
+  F1: "\uE031",
+  F2: "\uE032",
+  F3: "\uE033",
+  F4: "\uE034",
+  F5: "\uE035",
+  F6: "\uE036",
+  F7: "\uE037",
+  F8: "\uE038",
+  F9: "\uE039",
+  F10: "\uE03A",
+  F11: "\uE03B",
+  F12: "\uE03C",
+  Meta: "\uE03D",
+  MetaLeft: "\uE03D",
+  Command: "\uE03D",
+  ControlOrMeta: process.platform === "darwin" ? "\uE03D" : "\uE009",
+};
+
+export function buildKeyChordActions(keySpec: string): Array<{ type: "keyDown" | "keyUp"; value: string }> {
+  if (!keySpec) {
+    throw new Error("Key must be a non-empty string");
+  }
+  // Single literal "+" key vs chord "Shift+Tab"
+  const parts = keySpec === "+" ? ["+"] : keySpec.split("+").filter((p) => p.length > 0);
+  const resolved = parts.map((part) => {
+    if (BIDI_SPECIAL_KEYS[part] !== undefined) return BIDI_SPECIAL_KEYS[part];
+    const chars = Array.from(part);
+    if (chars.length === 1) return chars[0];
+    throw new Error(`Unsupported key '${part}' in '${keySpec}'`);
+  });
+
+  const actions: Array<{ type: "keyDown" | "keyUp"; value: string }> = [];
+  for (const code of resolved) {
+    actions.push({ type: "keyDown", value: code });
+  }
+  for (let i = resolved.length - 1; i >= 0; i--) {
+    actions.push({ type: "keyUp", value: resolved[i] });
+  }
+  return actions;
+}
+
+// ---- In-page DOM / ARIA helpers (serialized to BiDi script.callFunction, zero DOM mutation) ----
+
+/**
+ * Shared in-page helper source injected into `script.callFunction` declarations.
+ * Computes implicit/explicit ARIA roles and accessible names without mutating any DOM node.
+ */
+const IN_PAGE_ARIA_HELPERS = `
+  const INTERACTIVE_ROLES = new Set([
+    "button", "link", "textbox", "checkbox", "radio", "combobox", "listbox",
+    "menuitem", "menuitemcheckbox", "menuitemradio", "option", "searchbox",
+    "slider", "spinbutton", "switch", "tab", "treeitem"
+  ]);
+  const CONTENT_ROLES = new Set([
+    "heading", "cell", "gridcell", "columnheader", "rowheader",
+    "listitem", "article", "region", "main", "navigation"
+  ]);
+  const STRUCTURAL_ROLES = new Set([
+    "generic", "group", "list", "table", "row", "rowgroup", "grid", "treegrid",
+    "menu", "menubar", "toolbar", "tablist", "tree", "directory", "document",
+    "application", "presentation", "none"
+  ]);
+
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function implicitRole(el) {
+    const explicit = (el.getAttribute("role") || "").trim().split(/\\s+/)[0].toLowerCase();
+    if (explicit) return explicit;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "a" && el.hasAttribute("href")) return "link";
+    if (tag === "button") return "button";
+    if (tag === "textarea") return "textbox";
+    if (tag === "select") return el.multiple || el.size > 1 ? "listbox" : "combobox";
+    if (tag === "option") return "option";
+    if (tag === "input") {
+      const t = (el.getAttribute("type") || "text").toLowerCase();
+      if (t === "hidden") return "none";
+      if (t === "button" || t === "submit" || t === "reset" || t === "image") return "button";
+      if (t === "checkbox") return "checkbox";
+      if (t === "radio") return "radio";
+      if (t === "search") return "searchbox";
+      if (t === "range") return "slider";
+      if (t === "number") return "spinbutton";
+      return "textbox";
+    }
+    if (/^h[1-6]$/.test(tag)) return "heading";
+    if (tag === "article") return "article";
+    if (tag === "nav") return "navigation";
+    if (tag === "main") return "main";
+    if (tag === "section") return el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby") ? "region" : "generic";
+    if (tag === "ul" || tag === "ol") return "list";
+    if (tag === "li") return "listitem";
+    if (tag === "table") return "table";
+    if (tag === "tr") return "row";
+    if (tag === "td") return "cell";
+    if (tag === "th") return "columnheader";
+    if (tag === "p") return "paragraph";
+    if (tag === "img") return "img";
+    return "generic";
+  }
+
+  function accessibleName(el, role) {
+    const ariaLabel = el.getAttribute("aria-label");
+    if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim().replace(/\\s+/g, " ");
+    const labelledBy = el.getAttribute("aria-labelledby");
+    if (labelledBy) {
+      const parts = labelledBy.trim().split(/\\s+/)
+        .map((id) => document.getElementById(id))
+        .filter(Boolean)
+        .map((n) => (n.innerText || n.textContent || "").trim())
+        .filter(Boolean);
+      if (parts.length) return parts.join(" ").replace(/\\s+/g, " ");
+    }
+    if (el.id) {
+      try {
+        const lbl = document.querySelector("label[for=" + JSON.stringify(el.id) + "]");
+        if (lbl) {
+          const t = (lbl.innerText || lbl.textContent || "").trim();
+          if (t) return t.replace(/\\s+/g, " ");
+        }
+      } catch {}
+    }
+    const parentLabel = el.closest && el.closest("label");
+    if (parentLabel && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
+      const clone = parentLabel.cloneNode(true);
+      for (const ctrl of clone.querySelectorAll("input,textarea,select")) ctrl.remove();
+      const t = (clone.textContent || "").trim();
+      if (t) return t.replace(/\\s+/g, " ");
+    }
+    if (el.tagName === "INPUT") {
+      const t = (el.getAttribute("type") || "text").toLowerCase();
+      if ((t === "submit" || t === "button" || t === "reset") && el.value) {
+        return String(el.value).trim().replace(/\\s+/g, " ");
+      }
+    }
+    const placeholder = el.getAttribute("placeholder");
+    if (placeholder && placeholder.trim()) return placeholder.trim().replace(/\\s+/g, " ");
+    const alt = el.getAttribute("alt");
+    if (alt && alt.trim()) return alt.trim().replace(/\\s+/g, " ");
+    const title = el.getAttribute("title");
+    if (INTERACTIVE_ROLES.has(role) || role === "heading" || role === "img") {
+      const inner = (el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ");
+      if (inner) return inner.slice(0, 200);
+    }
+    if (title && title.trim()) return title.trim().replace(/\\s+/g, " ");
+    return "";
+  }
+
+  function findByRefOrSelector(spec) {
+    if (spec.kind === "ref") {
+      const matches = [];
+      const walker = document.createTreeWalker(document.documentElement || document.body, NodeFilter.SHOW_ELEMENT);
+      let node = walker.currentNode;
+      while (node) {
+        if (node.nodeType === 1) {
+          const el = node;
+          const style = window.getComputedStyle(el);
+          if (!el.hidden && el.getAttribute("aria-hidden") !== "true" && style.display !== "none" && style.visibility !== "hidden") {
+            const r = implicitRole(el);
+            if (r === spec.role) {
+              const n = accessibleName(el, r);
+              if (!spec.name || n === spec.name) {
+                matches.push(el);
+              }
+            }
+          }
+        }
+        node = walker.nextNode();
+      }
+      const idx = typeof spec.nth === "number" ? spec.nth : 0;
+      return { element: matches[idx] || null, count: matches.length };
+    }
+    const list = Array.from(document.querySelectorAll(spec.selector));
+    const visibleMatch = list.find((el) => isVisible(el));
+    return { element: visibleMatch || list[0] || null, count: list.length };
+  }
+`;
+
+interface TargetSpec {
+  kind: "ref" | "css";
+  selector: string;
+  role?: string;
+  name?: string;
+  nth?: number;
+}
+
+function resolveTargetSpec(selector: string, refMap?: RefMap): TargetSpec {
+  const ref = parseRef(selector);
+  if (ref) {
+    const entry = refMap?.[ref];
+    if (!entry) {
+      throw new Error(`Ref '${selector}' not found. Run browser_snapshot first to get current refs.`);
+    }
+    return {
+      kind: "ref",
+      selector,
+      role: entry.role,
+      name: entry.name,
+      nth: entry.nth,
+    };
+  }
+  return { kind: "css", selector };
+}
+
+interface PendingCommand {
+  resolve: (result: Record<string, unknown>) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+async function openBidiSocket(wsUrl: string, timeoutMs = 5_000): Promise<WebSocket> {
+  const validated = validateLoopbackWsUrl(wsUrl);
+  const ws = new WebSocket(validated);
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try {
+        ws.close();
+      } catch {
+        // Ignore close error
+      }
+      reject(new Error(`Timed out connecting to ${validated}`));
+    }, timeoutMs);
+
+    const onOpen = () => {
+      clearTimeout(timer);
+      ws.removeEventListener("error", onError);
+      resolve();
+    };
+    const onError = () => {
+      clearTimeout(timer);
+      ws.removeEventListener("open", onOpen);
+      reject(new Error(`Could not connect to ${validated}`));
+    };
+    ws.addEventListener("open", onOpen, { once: true });
+    ws.addEventListener("error", onError, { once: true });
+  });
+  return ws;
+}
+
+function buildMissingPortError(sessionName: string, firefoxRunning: boolean, firefoxApp: string): Error {
+  const nameArg = sessionName || "<name>";
+  if (firefoxRunning) {
+    return new Error(
+      `Firefox is running without WebDriver BiDi enabled on 127.0.0.1. ` +
+        `To quit and restart Firefox with session restore and BiDi enabled, re-run with --relaunch:\n` +
+        `  bp session create ${nameArg} --browser real-firefox --relaunch\n` +
+        `Or restart Firefox yourself in the background with:\n` +
+        `  open -g -a ${JSON.stringify(firefoxApp)} --args --remote-debugging-port ${DEFAULT_BIDI_PORT}`,
+    );
+  }
+  return new Error(
+    `Firefox is not running with --remote-debugging-port on 127.0.0.1. ` +
+      `Start Firefox in the background with:\n` +
+      `  open -g -a ${JSON.stringify(firefoxApp)} --args --remote-debugging-port ${DEFAULT_BIDI_PORT}\n` +
+      `Or pass --relaunch to start it automatically:\n` +
+      `  bp session create ${nameArg} --browser real-firefox --relaunch`,
+  );
+}
+
+/**
+ * Connect to a user's real Firefox over WebDriver BiDi (127.0.0.1 only).
+ * Opens a dedicated background tab for bp, tracks tabs bp creates so user tabs
+ * are never modified or closed, and never touches cookies/storage/credentials.
+ */
+export async function connectRealFirefox(
+  options: RealFirefoxLaunchOptions = {},
+  buffers?: {
+    consoleMessages: ConsoleMessage[];
+    networkRequests: NetworkRequest[];
+  },
+  deps: RealFirefoxDeps = {},
+): Promise<RealFirefoxSession> {
+  const firefoxApp = options.firefoxApp ?? DEFAULT_FIREFOX_APP_MAC;
+  const startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+  const profilesRoot = deps.firefoxProfilesRoot ?? defaultFirefoxProfilesRoot();
+  const findRunningPids = deps.findRunningFirefoxPids ?? defaultFindRunningFirefoxPids;
+  const terminatePid = deps.terminatePid ?? ((pid: number) => process.kill(pid, "SIGTERM"));
+  const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
+  const startFirefoxBg = deps.startFirefoxBackground ?? defaultStartFirefoxBackground;
+
+  const tryCandidates = async (): Promise<{ ws: WebSocket; wsUrl: string } | null> => {
+    const urls = await discoverBidiWsUrls(options, profilesRoot);
+    for (const candidate of urls) {
+      try {
+        const ws = await openBidiSocket(candidate, 2_500);
+        return { ws, wsUrl: candidate };
+      } catch {
+        // Try next candidate
+      }
+    }
+    return null;
+  };
+
+  let connected = await tryCandidates();
+
+  if (!connected) {
+    const runningPids = await findRunningPids(firefoxApp).catch(() => [] as number[]);
+    if (!options.relaunch) {
+      throw buildMissingPortError(options.sessionName ?? "firefox", runningPids.length > 0, firefoxApp);
+    }
+
+    // Explicit --relaunch requested by caller: quit running Firefox gracefully (SIGTERM only so
+    // sessionstore writes cleanly), then start Firefox inactive in the background with BiDi port.
+    if (runningPids.length > 0) {
+      for (const pid of runningPids) {
+        try {
+          terminatePid(pid);
+        } catch {
+          // Process may have already exited
+        }
+      }
+      const quitDeadline = Date.now() + startupTimeoutMs;
+      while (Date.now() < quitDeadline) {
+        if (runningPids.every((pid) => !isPidAlive(pid))) break;
+        await sleep(150);
+      }
+      if (runningPids.some((pid) => isPidAlive(pid))) {
+        throw new Error(
+          `Timed out waiting for Firefox (pid ${runningPids.join(", ")}) to quit cleanly during --relaunch. ` +
+            `Close any unsaved-work prompt in Firefox and retry.`,
+        );
+      }
+    }
+
+    const targetPort = options.port ?? DEFAULT_BIDI_PORT;
+    await startFirefoxBg(firefoxApp, targetPort, options.profileDir);
+
+    const startDeadline = Date.now() + startupTimeoutMs;
+    while (Date.now() < startDeadline && !connected) {
+      await sleep(200);
+      connected = await tryCandidates();
+    }
+    if (!connected) {
+      throw new Error(
+        `Relaunched Firefox with --remote-debugging-port ${targetPort}, but WebDriver BiDi did not become reachable on 127.0.0.1 within ${startupTimeoutMs}ms.`,
+      );
+    }
+  }
+
+  const { ws, wsUrl } = connected;
+  let nextId = 1;
+  const pending = new Map<number, PendingCommand>();
+  const ownedContexts = new Set<string>();
+  let activeContext = "";
+  let activeUrl = "about:blank";
+  let closed = false;
+
+  const consoleMessages = buffers?.consoleMessages ?? [];
+  const networkRequests = buffers?.networkRequests ?? [];
+
+  const rejectAllPending = (reason: Error) => {
+    for (const [id, waiter] of pending.entries()) {
+      pending.delete(id);
+      clearTimeout(waiter.timer);
+      waiter.reject(reason);
+    }
+  };
+
+  ws.addEventListener("close", () => {
+    closed = true;
+    rejectAllPending(new Error("WebDriver BiDi WebSocket connection closed"));
+  });
+
+  ws.addEventListener("error", () => {
+    if (ws.readyState !== WebSocket.OPEN) {
+      rejectAllPending(new Error("WebDriver BiDi WebSocket error"));
+    }
+  });
+
+  ws.addEventListener("message", (ev) => {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (typeof msg.id === "number" && pending.has(msg.id)) {
+      const waiter = pending.get(msg.id)!;
+      pending.delete(msg.id);
+      clearTimeout(waiter.timer);
+      if (msg.type === "success") {
+        waiter.resolve((msg.result as Record<string, unknown>) ?? {});
+      } else {
+        const errCode = typeof msg.error === "string" ? msg.error : "bidi_error";
+        const errMsg = typeof msg.message === "string" ? msg.message : "WebDriver BiDi command failed";
+        waiter.reject(new Error(`${errCode}: ${errMsg}`));
+      }
+      return;
+    }
+
+    if (msg.type === "event" && typeof msg.method === "string") {
+      const params = (msg.params as Record<string, unknown>) ?? {};
+      handleEvent(msg.method, params);
+    }
+  });
+
+  function handleEvent(method: string, params: Record<string, unknown>): void {
+    if (method === "browsingContext.domContentLoaded" || method === "browsingContext.fragmentNavigated" || method === "browsingContext.load") {
+      if (params.context === activeContext && typeof params.url === "string") {
+        activeUrl = params.url;
+      }
+      return;
+    }
+    if (method === "browsingContext.contextDestroyed") {
+      const ctx = typeof params.context === "string" ? params.context : "";
+      if (ctx) {
+        ownedContexts.delete(ctx);
+        if (activeContext === ctx) {
+          const fallback = ownedContexts.values().next().value;
+          if (fallback) activeContext = fallback;
+        }
+      }
+      return;
+    }
+    if (method === "log.entryAdded") {
+      const source = (params.source as { context?: string } | undefined)?.context;
+      // Record ONLY logs from tabs bp owns (never leak logs from the user's other open tabs).
+      if (!source || !ownedContexts.has(source)) return;
+      const level = typeof params.method === "string" ? params.method : typeof params.level === "string" ? params.level : "log";
+      const text = typeof params.text === "string" ? params.text : "";
+      consoleMessages.push({
+        type: level,
+        text,
+        timestamp: typeof params.timestamp === "number" ? params.timestamp : Date.now(),
+      });
+      if (consoleMessages.length > 1000) consoleMessages.shift();
+      return;
+    }
+    if (method === "network.beforeRequestSent") {
+      const ctx = typeof params.context === "string" ? params.context : "";
+      if (!ctx || !ownedContexts.has(ctx)) return;
+      const req = params.request as { url?: string; method?: string } | undefined;
+      if (req?.url) {
+        networkRequests.push({
+          url: req.url,
+          method: req.method ?? "GET",
+          timestamp: typeof params.timestamp === "number" ? params.timestamp : Date.now(),
+        });
+        if (networkRequests.length > 1000) networkRequests.shift();
+      }
+      return;
+    }
+    if (method === "network.responseCompleted") {
+      const ctx = typeof params.context === "string" ? params.context : "";
+      if (!ctx || !ownedContexts.has(ctx)) return;
+      const req = params.request as { url?: string } | undefined;
+      const res = params.response as { status?: number } | undefined;
+      if (req?.url && typeof res?.status === "number") {
+        const match = networkRequests.find((r) => r.url === req.url && r.status === undefined);
+        if (match) match.status = res.status;
+      }
+    }
+  }
+
+  function send(method: string, params: Record<string, unknown> = {}, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      if (closed || ws.readyState !== WebSocket.OPEN) {
+        reject(new Error("WebDriver BiDi session is closed"));
+        return;
+      }
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for BiDi ${method}`));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async function subscribeOwnedContext(context: string): Promise<void> {
+    await send("session.subscribe", {
+      events: [
+        "log.entryAdded",
+        "network.beforeRequestSent",
+        "network.responseCompleted",
+        "browsingContext.domContentLoaded",
+        "browsingContext.fragmentNavigated",
+        "browsingContext.contextDestroyed",
+      ],
+      contexts: [context],
+    }).catch(() => {
+      // Older or minimal fake BiDi servers in tests may not implement session.subscribe
+    });
+  }
+
+  let sessionId = "";
+  try {
+    const newSession = await send("session.new", { capabilities: {} }, 10_000);
+    sessionId = typeof newSession.sessionId === "string" ? newSession.sessionId : "";
+
+    // Open a dedicated background tab so bp never overwrites or steals focus from the user's current tab.
+    const created = await send("browsingContext.create", { type: "tab", background: true }, 10_000);
+    const ctx = typeof created.context === "string" ? created.context : "";
+    if (!ctx) {
+      throw new Error("Firefox browsingContext.create did not return a context id");
+    }
+    ownedContexts.add(ctx);
+    activeContext = ctx;
+    await subscribeOwnedContext(ctx);
+  } catch (err) {
+    try {
+      for (const ctx of ownedContexts) {
+        await send("browsingContext.close", { context: ctx }, 2_000).catch(() => {});
+      }
+      if (sessionId) await send("session.end", {}, 2_000).catch(() => {});
+      ws.close();
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err;
+  }
+
+  async function callInPage<T>(functionDeclaration: string, args: unknown[] = [], timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS): Promise<T> {
+    const bidiArgs = args.map((arg) => toBidiLocalValue(arg));
+    const res = await send(
+      "script.callFunction",
+      {
+        functionDeclaration,
+        arguments: bidiArgs,
+        target: { context: activeContext },
+        awaitPromise: true,
+        resultOwnership: "none",
+      },
+      timeoutMs,
+    );
+    if (res.type === "exception") {
+      const details = res.exceptionDetails as { text?: string } | undefined;
+      throw new Error(details?.text ?? "In-page script threw an exception");
+    }
+    return deserializeBidiValue(res.result) as T;
+  }
+
+  async function locateVisiblePoint(
+    selector: string,
+    refMap: RefMap,
+    timeoutMs: number,
+  ): Promise<{ x: number; y: number; valueLength: number; tagName: string }> {
+    const spec = resolveTargetSpec(selector, refMap);
+    const deadline = Date.now() + timeoutMs;
+    let lastReason = "not found";
+
+    while (Date.now() <= deadline) {
+      const probe = await callInPage<{
+        status: string;
+        x?: number;
+        y?: number;
+        valueLength?: number;
+        tagName?: string;
+      }>(
+        `(spec) => {
+          ${IN_PAGE_ARIA_HELPERS}
+          const found = findByRefOrSelector(spec);
+          if (!found.element) {
+            return { status: "missing" };
+          }
+          if (spec.kind === "css" && found.count > 1) {
+            // Match Playwright strictness if multiple visible matches? Wait: check if first is unique or report strict
+          }
+          const el = found.element;
+          el.scrollIntoView({ block: "center", inline: "center" });
+          if (!isVisible(el)) {
+            return { status: "hidden" };
+          }
+          const r = el.getBoundingClientRect();
+          const x = Math.max(0, Math.round(r.left + r.width / 2));
+          const y = Math.max(0, Math.round(r.top + r.height / 2));
+          const val = (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) ? String(el.value || "") : "";
+          return { status: "ok", x, y, valueLength: val.length, tagName: el.tagName.toLowerCase() };
+        }`,
+        [spec],
+        Math.max(5_000, timeoutMs),
+      );
+
+      if (probe.status === "ok" && typeof probe.x === "number" && typeof probe.y === "number") {
+        return {
+          x: probe.x,
+          y: probe.y,
+          valueLength: probe.valueLength ?? 0,
+          tagName: probe.tagName ?? "",
+        };
+      }
+      lastReason = probe.status === "hidden" ? "element is not visible" : "element not found";
+      if (Date.now() + 100 > deadline) break;
+      await sleep(100);
+    }
+
+    if (lastReason === "element is not visible") {
+      throw new Error(`Element "${selector}" is not visible. Try scrolling it into view or check if it's hidden.`);
+    }
+    throw new Error(
+      `Timeout waiting for "${selector}". The element may not exist or may be slow to appear. Try increasing timeout or check the selector.`,
+    );
+  }
+
+  async function refreshActiveUrl(): Promise<string> {
+    try {
+      const tree = await send("browsingContext.getTree", { root: activeContext, maxDepth: 0 }, 5_000);
+      const contexts = tree.contexts as Array<{ url?: string }> | undefined;
+      if (contexts?.[0]?.url) {
+        activeUrl = contexts[0].url;
+      }
+    } catch {
+      // Keep last known activeUrl
+    }
+    return activeUrl;
+  }
+
+  return {
+    kind: "real-firefox",
+    wsUrl,
+    sessionId,
+    currentUrl: () => activeUrl,
+    currentContext: () => activeContext,
+    ownedContexts: () => ownedContexts,
+    send,
+
+    async navigate(url: string): Promise<{ url: string }> {
+      const res = await send("browsingContext.navigate", {
+        context: activeContext,
+        url,
+        wait: "interactive",
+      });
+      activeUrl = typeof res.url === "string" ? res.url : url;
+      return { url: activeUrl };
+    },
+
+    async navigateBack(): Promise<{ url: string }> {
+      await send("browsingContext.traverseHistory", {
+        context: activeContext,
+        delta: -1,
+      });
+      const url = await refreshActiveUrl();
+      return { url };
+    },
+
+    async getText(selector?: string, refMap?: RefMap, timeoutMs = 5_000): Promise<{ title: string; url: string; text: string }> {
+      if (selector) {
+        const spec = resolveTargetSpec(selector, refMap);
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() <= deadline) {
+          const found = await callInPage<{ ok: boolean; title: string; url: string; text: string }>(
+            `(spec) => {
+              ${IN_PAGE_ARIA_HELPERS}
+              const { element } = findByRefOrSelector(spec);
+              if (!element) return { ok: false, title: document.title, url: location.href, text: "" };
+              return {
+                ok: true,
+                title: document.title,
+                url: location.href,
+                text: (element.innerText ?? element.textContent ?? "").trim(),
+              };
+            }`,
+            [spec],
+          );
+          if (found.ok) {
+            activeUrl = found.url || activeUrl;
+            return { title: found.title, url: found.url, text: found.text };
+          }
+          if (Date.now() + 100 > deadline) break;
+          await sleep(100);
+        }
+        throw new Error(`Timeout waiting for "${selector}". The element may not exist or may be slow to appear.`);
+      }
+
+      const pageInfo = await callInPage<{ title: string; url: string; text: string }>(
+        `() => ({
+          title: document.title,
+          url: location.href,
+          text: document.body ? (document.body.innerText || "").trim() : "",
+        })`,
+      );
+      activeUrl = pageInfo.url || activeUrl;
+      return pageInfo;
+    },
+
+    async snapshot(snapshotOpts = {}): Promise<RealFirefoxSnapshotResult> {
+      const res = await callInPage<{
+        title: string;
+        url: string;
+        tree: string;
+        refs: RefMap;
+      }>(
+        `(opts) => {
+          ${IN_PAGE_ARIA_HELPERS}
+          const root = opts.selector ? document.querySelector(opts.selector) : (document.body || document.documentElement);
+          if (!root) {
+            return { title: document.title, url: location.href, tree: "(empty)", refs: {} };
+          }
+
+          let refCounter = 0;
+          const refs = {};
+          const counts = new Map();
+          const refsByKey = new Map();
+          const lines = [];
+
+          function track(role, name) {
+            const ref = "e" + (++refCounter);
+            const key = role + ":" + (name || "");
+            const nth = counts.get(key) || 0;
+            counts.set(key, nth + 1);
+            const list = refsByKey.get(key) || [];
+            list.push(ref);
+            refsByKey.set(key, list);
+            refs[ref] = name ? { role, name, nth } : { role, nth };
+            return { ref, nth };
+          }
+
+          function walk(el, depth) {
+            if (!el || el.nodeType !== 1) return;
+            if (el.hidden || el.getAttribute("aria-hidden") === "true") return;
+            const style = window.getComputedStyle(el);
+            if (style.display === "none" || style.visibility === "hidden") return;
+            if (typeof opts.maxDepth === "number" && depth > opts.maxDepth) return;
+
+            const role = implicitRole(el);
+            if (role === "none" || role === "presentation") {
+              for (const child of el.children) walk(child, depth);
+              return;
+            }
+
+            const isInteractive = INTERACTIVE_ROLES.has(role);
+            const isContent = CONTENT_ROLES.has(role);
+            const isStructural = STRUCTURAL_ROLES.has(role);
+            const name = accessibleName(el, role);
+
+            if (opts.interactive) {
+              if (isInteractive) {
+                const { ref, nth } = track(role, name);
+                let line = "- " + role;
+                if (name) line += " " + JSON.stringify(name);
+                line += " [ref=" + ref + "]";
+                if (nth > 0) line += " [nth=" + nth + "]";
+                lines.push(line);
+              }
+              for (const child of el.children) walk(child, depth + 1);
+              return;
+            }
+
+            // Collapse pure generic wrappers that have no accessible name so depth stays readable
+            if (role === "generic" && !name) {
+              for (const child of el.children) walk(child, depth);
+              return;
+            }
+
+            const indent = "  ".repeat(depth);
+            const shouldHaveRef = isInteractive || (isContent && Boolean(name));
+
+            if (role === "paragraph") {
+              const txt = (el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ");
+              if (txt) {
+                lines.push(indent + "- paragraph: " + txt.slice(0, 300));
+              }
+              return;
+            }
+
+            if (opts.compact && isStructural && !name && el.children.length === 0) {
+              return;
+            }
+
+            let line = indent + "- " + role;
+            if (name) line += " " + JSON.stringify(name);
+            if (shouldHaveRef) {
+              const { ref, nth } = track(role, name);
+              line += " [ref=" + ref + "]";
+              if (nth > 0) line += " [nth=" + nth + "]";
+            }
+            if (role === "heading") {
+              const m = /^h([1-6])$/i.exec(el.tagName);
+              if (m) line += " [level=" + m[1] + "]";
+            }
+            lines.push(line);
+
+            // Leaf interactive elements (button, link) already include their text in name
+            if (role === "button" || role === "textbox" || role === "searchbox" || role === "checkbox" || role === "radio") {
+              return;
+            }
+            for (const child of el.children) {
+              walk(child, depth + 1);
+            }
+          }
+
+          walk(root, 0);
+
+          // Strip nth from non-duplicate role+name entries (matches snapshot.ts)
+          for (const [key, refList] of refsByKey.entries()) {
+            if (refList.length <= 1) {
+              for (const ref of refList) {
+                delete refs[ref].nth;
+              }
+            }
+          }
+
+          const tree = lines.length > 0
+            ? lines.join("\\n")
+            : (opts.interactive ? "(no interactive elements)" : "(empty)");
+          return { title: document.title, url: location.href, tree, refs };
+        }`,
+        [
+          {
+            interactive: snapshotOpts.interactive ?? false,
+            compact: snapshotOpts.compact ?? false,
+            maxDepth: snapshotOpts.maxDepth ?? null,
+            selector: snapshotOpts.selector ?? null,
+          },
+        ],
+      );
+      activeUrl = res.url || activeUrl;
+      return res;
+    },
+
+    async evaluate(script: string): Promise<unknown> {
+      const res = await send("script.evaluate", {
+        expression: script,
+        target: { context: activeContext },
+        awaitPromise: true,
+        resultOwnership: "none",
+      });
+      if (res.type === "exception") {
+        const details = res.exceptionDetails as { text?: string } | undefined;
+        throw new Error(details?.text ?? "Evaluation failed");
+      }
+      return deserializeBidiValue(res.result);
+    },
+
+    async click(selector: string, refMap: RefMap, timeoutMs = 5_000): Promise<void> {
+      const { x, y } = await locateVisiblePoint(selector, refMap, timeoutMs);
+      await send(
+        "input.performActions",
+        {
+          context: activeContext,
+          actions: [
+            {
+              type: "pointer",
+              id: "mouse-0",
+              parameters: { pointerType: "mouse" },
+              actions: [
+                { type: "pointerMove", x, y, duration: 0 },
+                { type: "pointerDown", button: 0 },
+                { type: "pointerUp", button: 0 },
+              ],
+            },
+          ],
+        },
+        Math.max(DEFAULT_COMMAND_TIMEOUT_MS, timeoutMs),
+      );
+      await send("input.releaseActions", { context: activeContext }).catch(() => {});
+      await refreshActiveUrl();
+    },
+
+    async type(selector: string, text: string, submit: boolean, refMap: RefMap, timeoutMs = 5_000): Promise<void> {
+      const spec = resolveTargetSpec(selector, refMap);
+      const { x, y } = await locateVisiblePoint(selector, refMap, timeoutMs);
+
+      // Focus target via real BiDi pointer click
+      await send(
+        "input.performActions",
+        {
+          context: activeContext,
+          actions: [
+            {
+              type: "pointer",
+              id: "mouse-0",
+              parameters: { pointerType: "mouse" },
+              actions: [
+                { type: "pointerMove", x, y, duration: 0 },
+                { type: "pointerDown", button: 0 },
+                { type: "pointerUp", button: 0 },
+              ],
+            },
+          ],
+        },
+        Math.max(DEFAULT_COMMAND_TIMEOUT_MS, timeoutMs),
+      );
+
+      // Select any existing input/textarea value so a single BiDi Backspace replaces it cleanly
+      const hasSelectionToClear = await callInPage<boolean>(
+        `(spec) => {
+          ${IN_PAGE_ARIA_HELPERS}
+          const { element } = findByRefOrSelector(spec);
+          if (element && (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)) {
+            if (element.value && element.value.length > 0 && typeof element.select === "function") {
+              element.select();
+              return true;
+            }
+          }
+          return false;
+        }`,
+        [spec],
+      );
+
+      const keyActions: Array<{ type: "keyDown" | "keyUp"; value: string }> = [];
+      if (hasSelectionToClear) {
+        keyActions.push({ type: "keyDown", value: "\uE003" }, { type: "keyUp", value: "\uE003" });
+      }
+      for (const ch of Array.from(text)) {
+        const keyVal = ch === "\n" ? "\uE007" : ch;
+        keyActions.push({ type: "keyDown", value: keyVal }, { type: "keyUp", value: keyVal });
+      }
+      if (submit) {
+        keyActions.push({ type: "keyDown", value: "\uE007" }, { type: "keyUp", value: "\uE007" });
+      }
+
+      if (keyActions.length > 0) {
+        await send(
+          "input.performActions",
+          {
+            context: activeContext,
+            actions: [{ type: "key", id: "keyboard-0", actions: keyActions }],
+          },
+          Math.max(DEFAULT_COMMAND_TIMEOUT_MS, timeoutMs),
+        );
+      }
+      await send("input.releaseActions", { context: activeContext }).catch(() => {});
+      await refreshActiveUrl();
+    },
+
+    async pressKey(key: string): Promise<void> {
+      const actions = buildKeyChordActions(key);
+      await send("input.performActions", {
+        context: activeContext,
+        actions: [{ type: "key", id: "keyboard-0", actions }],
+      });
+      await send("input.releaseActions", { context: activeContext }).catch(() => {});
+      await refreshActiveUrl();
+    },
+
+    async hover(selector: string, refMap: RefMap, timeoutMs = 5_000): Promise<void> {
+      const { x, y } = await locateVisiblePoint(selector, refMap, timeoutMs);
+      await send(
+        "input.performActions",
+        {
+          context: activeContext,
+          actions: [
+            {
+              type: "pointer",
+              id: "mouse-0",
+              parameters: { pointerType: "mouse" },
+              actions: [{ type: "pointerMove", x, y, duration: 0 }],
+            },
+          ],
+        },
+        Math.max(DEFAULT_COMMAND_TIMEOUT_MS, timeoutMs),
+      );
+      await send("input.releaseActions", { context: activeContext }).catch(() => {});
+    },
+
+    async scroll(scrollOpts: RealFirefoxScrollOptions = {}): Promise<{ deltaX: number; deltaY: number; scrollX: number; scrollY: number }> {
+      const amount = scrollOpts.amount ?? 600;
+      const dir = scrollOpts.direction ?? "down";
+      let deltaX = scrollOpts.dx ?? 0;
+      let deltaY = scrollOpts.dy ?? 0;
+      if (scrollOpts.dx === undefined && scrollOpts.dy === undefined) {
+        if (dir === "down") deltaY = amount;
+        else if (dir === "up") deltaY = -amount;
+        else if (dir === "right") deltaX = amount;
+        else if (dir === "left") deltaX = -amount;
+      }
+
+      let x = 200;
+      let y = 200;
+      let spec: TargetSpec | null = null;
+      if (scrollOpts.selector) {
+        spec = resolveTargetSpec(scrollOpts.selector, scrollOpts.refMap ?? {});
+        const pt = await locateVisiblePoint(scrollOpts.selector, scrollOpts.refMap ?? {}, scrollOpts.timeoutMs ?? 5_000);
+        x = pt.x;
+        y = pt.y;
+      } else {
+        const vp = await callInPage<{ w: number; h: number; sx: number; sy: number }>(
+          `() => ({
+            w: Math.max(100, window.innerWidth || 800),
+            h: Math.max(100, window.innerHeight || 600),
+            sx: window.scrollX || 0,
+            sy: window.scrollY || 0,
+          })`,
+        );
+        x = Math.round(vp.w / 2);
+        y = Math.round(vp.h / 2);
+      }
+
+      const before = await callInPage<{ sx: number; sy: number }>(
+        `(spec) => {
+          ${IN_PAGE_ARIA_HELPERS}
+          if (spec) {
+            const { element } = findByRefOrSelector(spec);
+            if (element) return { sx: element.scrollLeft || 0, sy: element.scrollTop || 0 };
+          }
+          return { sx: window.scrollX || 0, sy: window.scrollY || 0 };
+        }`,
+        [spec],
+      );
+
+      await send("input.performActions", {
+        context: activeContext,
+        actions: [
+          {
+            type: "wheel",
+            id: "wheel-0",
+            actions: [
+              {
+                type: "scroll",
+                x,
+                y,
+                deltaX: Math.round(deltaX),
+                deltaY: Math.round(deltaY),
+                duration: 50,
+                origin: "viewport",
+              },
+            ],
+          },
+        ],
+      });
+      await send("input.releaseActions", { context: activeContext }).catch(() => {});
+
+      // In Firefox, background tabs created with `background: true` have no painted APZ layer, so
+      // compositor wheel input leaves scrollX/scrollY unchanged unless scrolled via DOM scrollBy.
+      const after = await callInPage<{ sx: number; sy: number }>(
+        `(spec, dx, dy, prevX, prevY) => {
+          ${IN_PAGE_ARIA_HELPERS}
+          if (spec) {
+            const { element } = findByRefOrSelector(spec);
+            if (element) {
+              if ((element.scrollLeft || 0) === prevX && (element.scrollTop || 0) === prevY && (dx !== 0 || dy !== 0)) {
+                if (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) {
+                  element.scrollBy(dx, dy);
+                } else {
+                  window.scrollBy(dx, dy);
+                }
+              }
+              return { sx: element.scrollLeft || window.scrollX || 0, sy: element.scrollTop || window.scrollY || 0 };
+            }
+          }
+          if ((window.scrollX || 0) === prevX && (window.scrollY || 0) === prevY && (dx !== 0 || dy !== 0)) {
+            window.scrollBy(dx, dy);
+          }
+          return { sx: window.scrollX || 0, sy: window.scrollY || 0 };
+        }`,
+        [spec, deltaX, deltaY, before.sx, before.sy],
+      );
+
+      return { deltaX, deltaY, scrollX: after.sx, scrollY: after.sy };
+    },
+
+    async waitFor(waitOpts): Promise<void> {
+      const timeoutMs = waitOpts.timeoutMs ?? 30_000;
+      const state = waitOpts.state ?? "visible";
+      const deadline = Date.now() + timeoutMs;
+
+      if (!waitOpts.selector) {
+        while (Date.now() <= deadline) {
+          const ready = await callInPage<string>("() => document.readyState");
+          if (ready === "complete") return;
+          if (Date.now() + 100 > deadline) break;
+          await sleep(100);
+        }
+        throw new Error(`Timeout waiting for page load (${timeoutMs}ms)`);
+      }
+
+      const spec = resolveTargetSpec(waitOpts.selector, waitOpts.refMap ?? {});
+      while (Date.now() <= deadline) {
+        const matched = await callInPage<boolean>(
+          `(spec, desired) => {
+            ${IN_PAGE_ARIA_HELPERS}
+            const { element } = findByRefOrSelector(spec);
+            if (desired === "attached") return Boolean(element);
+            if (desired === "detached") return !element;
+            if (desired === "visible") return Boolean(element && isVisible(element));
+            if (desired === "hidden") return !element || !isVisible(element);
+            return false;
+          }`,
+          [spec, state],
+        );
+        if (matched) return;
+        if (Date.now() + 100 > deadline) break;
+        await sleep(100);
+      }
+      throw new Error(`Timeout waiting for "${waitOpts.selector}" to become ${state}.`);
+    },
+
+    async screenshot(shotOpts = {}): Promise<Buffer> {
+      const res = await send("browsingContext.captureScreenshot", {
+        context: activeContext,
+        ...(shotOpts.fullPage ? { origin: "document" } : {}),
+      });
+      const b64 = typeof res.data === "string" ? res.data : "";
+      if (!b64) {
+        throw new Error("Firefox browsingContext.captureScreenshot returned empty image data");
+      }
+      return Buffer.from(b64, "base64");
+    },
+
+    async tabs(tabOpts = {}): Promise<{ text: string; data?: RealFirefoxTabInfo[] }> {
+      const act = tabOpts.action ?? "list";
+      const tree = await send("browsingContext.getTree", { maxDepth: 0 });
+      const rawContexts = (tree.contexts as Array<{ context: string; url?: string }> | undefined) ?? [];
+
+      if (act === "list") {
+        const items: RealFirefoxTabInfo[] = rawContexts.map((c, i) => ({
+          index: i,
+          context: c.context,
+          url: c.url ?? "",
+          owned: ownedContexts.has(c.context),
+          active: c.context === activeContext,
+        }));
+        const lines = items.map(
+          (t) => `${t.index}: ${t.url}${t.active ? " [active]" : ""}${t.owned ? " (bp)" : ""}`,
+        );
+        return {
+          text: `Tabs (${items.length}):\n${lines.join("\n")}`,
+          data: items,
+        };
+      }
+
+      if (act === "new") {
+        // Always open in background so focus is never stolen from the user.
+        const created = await send("browsingContext.create", { type: "tab", background: true });
+        const newCtx = typeof created.context === "string" ? created.context : "";
+        if (!newCtx) throw new Error("browsingContext.create returned no context id");
+        ownedContexts.add(newCtx);
+        activeContext = newCtx;
+        activeUrl = "about:blank";
+        await subscribeOwnedContext(newCtx);
+        if (tabOpts.url) {
+          const navRes = await send("browsingContext.navigate", {
+            context: activeContext,
+            url: tabOpts.url,
+            wait: "interactive",
+          });
+          activeUrl = typeof navRes.url === "string" ? navRes.url : tabOpts.url;
+        }
+        return { text: `Created new tab${tabOpts.url ? ` at ${tabOpts.url}` : ""}` };
+      }
+
+      if (act === "switch") {
+        if (tabOpts.index === undefined || tabOpts.index < 0 || tabOpts.index >= rawContexts.length) {
+          throw new Error(`Invalid tab index. Valid range: 0-${rawContexts.length - 1}`);
+        }
+        // Switch bp's target context WITHOUT calling browsingContext.activate (never steal focus).
+        const chosen = rawContexts[tabOpts.index];
+        activeContext = chosen.context;
+        activeUrl = chosen.url ?? activeUrl;
+        return { text: `Switched to tab ${tabOpts.index}: ${activeUrl}` };
+      }
+
+      if (act === "close") {
+        const targetIdx =
+          tabOpts.index ?? rawContexts.findIndex((c) => c.context === activeContext);
+        if (targetIdx < 0 || targetIdx >= rawContexts.length) {
+          throw new Error(`Invalid tab index. Valid range: 0-${rawContexts.length - 1}`);
+        }
+        const target = rawContexts[targetIdx];
+        if (!ownedContexts.has(target.context)) {
+          throw new Error(
+            `Refusing to close tab ${targetIdx} (${target.url ?? ""}): tab was not opened by this bp session.`,
+          );
+        }
+        if (ownedContexts.size <= 1) {
+          throw new Error("Cannot close the last bp-owned tab (use session_destroy to close the session)");
+        }
+        await send("browsingContext.close", { context: target.context });
+        ownedContexts.delete(target.context);
+        if (activeContext === target.context) {
+          const nextCtx = ownedContexts.values().next().value!;
+          activeContext = nextCtx;
+          await refreshActiveUrl();
+        }
+        return { text: `Closed tab ${targetIdx}` };
+      }
+
+      throw new Error(`Unknown action: ${String(act)}`);
+    },
+
+    async close(): Promise<void> {
+      if (closed) return;
+      const toClose = Array.from(ownedContexts);
+      ownedContexts.clear();
+      for (const ctx of toClose) {
+        await send("browsingContext.close", { context: ctx }, 5_000).catch(() => {});
+      }
+      await send("session.end", {}, 5_000).catch(() => {});
+      closed = true;
+      try {
+        ws.close();
+      } catch {
+        // Ignore close error
+      }
+    },
+  };
+}
+
+function toBidiLocalValue(val: unknown): Record<string, unknown> {
+  if (val === undefined) return { type: "undefined" };
+  if (val === null) return { type: "null" };
+  if (typeof val === "boolean") return { type: "boolean", value: val };
+  if (typeof val === "number") return { type: "number", value: val };
+  if (typeof val === "string") return { type: "string", value: val };
+  if (Array.isArray(val)) return { type: "array", value: val.map((item) => toBidiLocalValue(item)) };
+  if (typeof val === "object") {
+    const entries = Object.entries(val as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => [k, toBidiLocalValue(v)]);
+    return { type: "object", value: entries };
+  }
+  return { type: "string", value: String(val) };
+}

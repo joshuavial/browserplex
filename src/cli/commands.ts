@@ -51,7 +51,7 @@ export const COMMANDS: CommandSpec[] = [
     tool: "session_create",
     positionals: [{ key: "name", required: true, desc: "session name" }],
     flags: {
-      browser: { key: "type", type: "string", alias: "b", desc: "camoufox (default, or $BROWSERPLEX_BROWSER)|chromium|firefox|webkit|electron|tauri" },
+      browser: { key: "type", type: "string", alias: "b", desc: "camoufox (default, or $BROWSERPLEX_BROWSER)|chromium|firefox|webkit|electron|tauri|real-firefox" },
       headless: { type: "boolean", desc: "run headless (default)" },
       headed: { type: "boolean", desc: "open a visible window (any browser type)" },
       "browser-arg": { key: "browserArgs", type: "string[]", desc: "chromium: process arg (repeatable)" },
@@ -64,7 +64,11 @@ export const COMMANDS: CommandSpec[] = [
       env: { type: "string[]", desc: "electron/tauri: K=V env var (repeatable)" },
       "window-title": { key: "windowTitle", type: "string", desc: "tauri screenshot window title hint" },
       "window-owner": { key: "windowOwner", type: "string", desc: "tauri screenshot owner/process hint" },
-      "startup-timeout": { key: "startupTimeoutMs", type: "number", desc: "tauri startup timeout in ms" },
+      "startup-timeout": { key: "startupTimeoutMs", type: "number", desc: "tauri/real-firefox startup timeout in ms" },
+      "remote-debugging-port": { key: "remoteDebuggingPort", type: "number", desc: "real-firefox: BiDi port on 127.0.0.1 (default: auto-discover or 9222)" },
+      "firefox-profile": { key: "firefoxProfile", type: "string", desc: "real-firefox: explicit Firefox profile dir" },
+      "firefox-app": { key: "firefoxApp", type: "string", desc: "real-firefox: Firefox.app or binary path" },
+      relaunch: { type: "boolean", desc: "real-firefox: quit and restart Firefox with --remote-debugging-port (restores session)" },
     },
     summary: "Create a named browser session",
   },
@@ -132,6 +136,13 @@ export const COMMANDS: CommandSpec[] = [
   },
   { path: ["back"], tool: "browser_navigate_back", summary: "Go back in history" },
   {
+    path: ["text"],
+    tool: "browser_text",
+    positionals: [{ key: "selector", required: false, desc: "ref (@e1) or CSS selector (default: body)" }],
+    flags: { timeout: TIMEOUT, frame: FRAME },
+    summary: "Extract visible text from the page or an element",
+  },
+  {
     path: ["snapshot"],
     tool: "browser_snapshot",
     flags: {
@@ -183,6 +194,20 @@ export const COMMANDS: CommandSpec[] = [
     positionals: [{ key: "selector", required: true, desc: "ref or CSS selector" }],
     flags: { timeout: TIMEOUT, frame: FRAME },
     summary: "Hover an element",
+  },
+  {
+    path: ["scroll"],
+    tool: "browser_scroll",
+    positionals: [{ key: "direction", required: false, desc: "down|up|left|right (default down)" }],
+    flags: {
+      amount: { type: "number", desc: "scroll distance in px (default 600)" },
+      dx: { type: "number", desc: "horizontal scroll delta in px" },
+      dy: { type: "number", desc: "vertical scroll delta in px" },
+      selector: { type: "string", desc: "ref or CSS selector to scroll" },
+      timeout: TIMEOUT,
+      frame: FRAME,
+    },
+    summary: "Scroll the page or an element",
   },
   {
     path: ["drag"],
@@ -328,15 +353,16 @@ function isFlag(t: string): boolean {
 }
 
 function findSpec(argv: string[]): { spec: CommandSpec; rest: string[] } {
+  const normalized = argv[0] === "create" ? ["session", "create", ...argv.slice(1)] : argv;
   // longest matching path prefix
   let best: CommandSpec | undefined;
   for (const spec of COMMANDS) {
-    if (spec.path.every((p, i) => argv[i] === p)) {
+    if (spec.path.every((p, i) => normalized[i] === p)) {
       if (!best || spec.path.length > best.path.length) best = spec;
     }
   }
-  if (!best) throw new CliError(`Unknown command: ${argv.filter((t) => !isFlag(t))[0] ?? ""}`);
-  return { spec: best, rest: argv.slice(best.path.length) };
+  if (!best) throw new CliError(`Unknown command: ${normalized.filter((t) => !isFlag(t))[0] ?? ""}`);
+  return { spec: best, rest: normalized.slice(best.path.length) };
 }
 
 function flagDefFor(spec: CommandSpec, token: string): { name: string; def: FlagDef } | null {
@@ -495,6 +521,13 @@ function buildArgs(spec: CommandSpec, positionals: string[], flags: Record<strin
     }
     if (!ok.includes(args.colorScheme)) {
       throw new CliError(`--color-scheme must be one of ${ok.join("|")}, got: ${args.colorScheme}`);
+    }
+  }
+
+  if (spec.tool === "browser_scroll" && args.direction !== undefined) {
+    const ok = ["down", "up", "left", "right"];
+    if (typeof args.direction !== "string" || !ok.includes(args.direction)) {
+      throw new CliError(`scroll direction must be one of ${ok.join("|")}, got: ${String(args.direction)}`);
     }
   }
 

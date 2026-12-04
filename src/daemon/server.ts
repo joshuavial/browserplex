@@ -128,7 +128,9 @@ async function handleRequest(line: string): Promise<DaemonResponse> {
     } finally {
       if (target) sessionManager.touch(target);
     }
-    if (req.tool === "session_create" || req.tool === "storage_load") await recordChildren();
+    if ((req.tool === "session_create" || req.tool === "storage_load") && req.args?.type !== "real-firefox") {
+      await recordChildren();
+    }
     return {
       id,
       ok: true,
