@@ -1,0 +1,996 @@
+import { createHash } from "node:crypto";
+import { chmod, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { decodeFrame, encodeFrame } from "../core/tauri.js";
+import {
+  buildKeyChordActions,
+  connectRealFirefox,
+  defaultStartFirefoxBackground,
+  deserializeBidiValue,
+  discoverBidiWsUrls,
+  parseProfilesIni,
+  protectedRealFirefoxPids,
+  resolveDefaultProfileFromIni,
+  validateLoopbackWsUrl,
+} from "../core/real-firefox.js";
+import { findOrphans, listProcesses, updateLedger } from "../core/reaper.js";
+import { sessionManager } from "../core/sessions.js";
+import * as actions from "../core/actions.js";
+
+const ONE_PIXEL_PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l2f5WQAAAABJRU5ErkJggg==";
+
+interface RecordedBidiCommand {
+  id: number;
+  method: string;
+  params: Record<string, unknown>;
+}
+
+/**
+ * Minimal loopback RFC 6455 WebSocket server speaking WebDriver BiDi for unit tests.
+ */
+async function startFakeBidiServer(options?: {
+  initialTabs?: Array<{ context: string; url: string }>;
+  docHidden?: boolean;
+  delayCreateTabNumber?: number;
+  delaySubscribeContext?: string;
+  onCommand?: (cmd: RecordedBidiCommand) => Record<string, unknown> | undefined;
+}) {
+  const recorded: RecordedBidiCommand[] = [];
+  const sockets = new Set<Socket>();
+  const tabs: Array<{ context: string; url: string; background?: boolean }> = (
+    options?.initialTabs ?? [{ context: "user-tab-1", url: "https://x.com/home" }]
+  ).map((t) => ({ ...t }));
+  let tabSeq = 1;
+  let scrollY = 0;
+  let inputValue = "existing";
+  let clickedCount = 0;
+  const docHidden = options?.docHidden ?? false;
+
+  let releaseDelayedCreate: (() => void) | undefined;
+  let delayedCreateArrivedResolve: (() => void) | undefined;
+  const delayedCreateArrived = new Promise<void>((r) => {
+    delayedCreateArrivedResolve = r;
+  });
+
+  let releaseDelayedSubscribe: (() => void) | undefined;
+  let delayedSubscribeArrivedResolve: (() => void) | undefined;
+  const delayedSubscribeArrived = new Promise<void>((r) => {
+    delayedSubscribeArrivedResolve = r;
+  });
+
+  const broadcast = (payload: Record<string, unknown>) => {
+    const frame = encodeFrame(JSON.stringify(payload));
+    for (const sock of sockets) {
+      if (!sock.destroyed) sock.write(frame);
+    }
+  };
+
+  const server: Server = createServer((conn) => {
+    conn.once("data", (chunk) => {
+      const req = chunk.toString("utf8");
+      const key = req.match(/^Sec-WebSocket-Key:\s*(.+)$/im)?.[1]?.trim();
+      if (!key) {
+        conn.destroy();
+        return;
+      }
+      const accept = createHash("sha1")
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest("base64");
+      conn.write(
+        [
+          "HTTP/1.1 101 Switching Protocols",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          `Sec-WebSocket-Accept: ${accept}`,
+          "\r\n",
+        ].join("\r\n"),
+      );
+      sockets.add(conn);
+      conn.on("close", () => sockets.delete(conn));
+
+      let buf = Buffer.alloc(0);
+      conn.on("data", (data) => {
+        buf = Buffer.concat([buf, data]);
+        while (buf.length > 0) {
+          const frame = decodeFrame(buf);
+          if (!frame) break;
+          buf = buf.subarray(frame.bytes);
+          if (frame.close) {
+            conn.end();
+            return;
+          }
+          if (!frame.text) continue;
+          const cmd = JSON.parse(frame.text) as RecordedBidiCommand;
+          recorded.push(cmd);
+
+          const custom = options?.onCommand?.(cmd);
+          if (custom) {
+            conn.write(encodeFrame(JSON.stringify(custom)));
+            continue;
+          }
+
+          const reply = (result: Record<string, unknown>) => {
+            if (!conn.destroyed) {
+              conn.write(encodeFrame(JSON.stringify({ type: "success", id: cmd.id, result })));
+            }
+          };
+
+          switch (cmd.method) {
+            case "session.new":
+              reply({
+                sessionId: "fake-bidi-session-1",
+                capabilities: { browserName: "firefox", "moz:processID": 99991 },
+              });
+              break;
+            case "session.subscribe": {
+              const ctxs = (cmd.params.contexts as string[] | undefined) ?? [];
+              if (options?.delaySubscribeContext && ctxs.includes(options.delaySubscribeContext)) {
+                releaseDelayedSubscribe = () => reply({ subscription: "sub-delayed" });
+                delayedSubscribeArrivedResolve?.();
+              } else {
+                reply({ subscription: "sub-1" });
+              }
+              break;
+            }
+            case "session.end":
+              reply({});
+              break;
+            case "browsingContext.create": {
+              const num = tabSeq++;
+              const ctx = `bp-tab-${num}`;
+              const finishCreate = () => {
+                tabs.push({ context: ctx, url: "about:blank", background: Boolean(cmd.params.background) });
+                reply({ context: ctx });
+              };
+              if (options?.delayCreateTabNumber === num) {
+                releaseDelayedCreate = finishCreate;
+                delayedCreateArrivedResolve?.();
+              } else {
+                finishCreate();
+              }
+              break;
+            }
+            case "browsingContext.getTree": {
+              const root = typeof cmd.params.root === "string" ? cmd.params.root : undefined;
+              const list = root ? tabs.filter((t) => t.context === root) : tabs;
+              reply({
+                contexts: list.map((t) => ({
+                  context: t.context,
+                  url: t.url,
+                  children: [],
+                })),
+              });
+              break;
+            }
+            case "browsingContext.navigate": {
+              const ctx = String(cmd.params.context);
+              const url = String(cmd.params.url);
+              const found = tabs.find((t) => t.context === ctx);
+              if (found) found.url = url;
+              reply({ navigation: "nav-1", url });
+              break;
+            }
+            case "browsingContext.traverseHistory": {
+              const ctx = String(cmd.params.context);
+              const found = tabs.find((t) => t.context === ctx);
+              if (found) found.url = "http://127.0.0.1:8080/prev";
+              reply({});
+              break;
+            }
+            case "browsingContext.close": {
+              const ctx = String(cmd.params.context);
+              const idx = tabs.findIndex((t) => t.context === ctx);
+              if (idx >= 0) tabs.splice(idx, 1);
+              reply({});
+              break;
+            }
+            case "browsingContext.captureScreenshot":
+              reply({ data: ONE_PIXEL_PNG_B64 });
+              break;
+            case "input.performActions": {
+              const acts = (cmd.params.actions as Array<Record<string, unknown>>) ?? [];
+              for (const src of acts) {
+                if (src.type === "pointer") {
+                  const steps = (src.actions as Array<Record<string, unknown>>) ?? [];
+                  if (steps.some((s) => s.type === "pointerDown")) {
+                    clickedCount++;
+                  }
+                } else if (src.type === "key") {
+                  const steps = (src.actions as Array<{ type: string; value: string }>) ?? [];
+                  const chars = Array.from(inputValue);
+                  for (const s of steps) {
+                    if (s.type !== "keyDown") continue;
+                    if (s.value === "\uE003") {
+                      chars.pop();
+                    } else if (s.value !== "\uE007" && s.value.codePointAt(0)! < 0xe000) {
+                      chars.push(s.value);
+                    }
+                  }
+                  inputValue = chars.join("");
+                } else if (src.type === "wheel") {
+                  if (!docHidden) {
+                    const steps = (src.actions as Array<{ deltaY?: number }>) ?? [];
+                    for (const s of steps) scrollY += s.deltaY ?? 0;
+                  }
+                }
+              }
+              reply({});
+              break;
+            }
+            case "input.releaseActions":
+              reply({});
+              break;
+            case "script.evaluate": {
+              const expr = String(cmd.params.expression);
+              if (expr === "throw new Error('boom')") {
+                reply({ type: "exception", exceptionDetails: { text: "Error: boom" } });
+              } else if (expr === "undefined") {
+                reply({ type: "success", result: { type: "undefined" } });
+              } else {
+                reply({
+                  type: "success",
+                  result: {
+                    type: "object",
+                    value: [
+                      ["clicked", { type: "number", value: clickedCount }],
+                      ["typed", { type: "string", value: inputValue }],
+                      ["scrollY", { type: "number", value: scrollY }],
+                    ],
+                  },
+                });
+              }
+              break;
+            }
+            case "script.callFunction": {
+              const fn = String(cmd.params.functionDeclaration);
+              if (fn.includes("let refCounter = 0;")) {
+                reply({
+                  type: "success",
+                  result: {
+                    type: "object",
+                    value: [
+                      ["title", { type: "string", value: "Fake Likes" }],
+                      ["url", { type: "string", value: "https://x.com/jv/likes" }],
+                      [
+                        "tree",
+                        {
+                          type: "string",
+                          value: '- heading "Likes" [ref=e1] [level=1]\n- button "Like" [ref=e2]\n- textbox "Search" [ref=e3]',
+                        },
+                      ],
+                      [
+                        "refs",
+                        {
+                          type: "object",
+                          value: [
+                            ["e1", { type: "object", value: [["role", { type: "string", value: "heading" }], ["name", { type: "string", value: "Likes" }]] }],
+                            ["e2", { type: "object", value: [["role", { type: "string", value: "button" }], ["name", { type: "string", value: "Like" }]] }],
+                            ["e3", { type: "object", value: [["role", { type: "string", value: "textbox" }], ["name", { type: "string", value: "Search" }]] }],
+                          ],
+                        },
+                      ],
+                    ],
+                  },
+                });
+              } else if (fn.includes('status: "ok"')) {
+                reply({
+                  type: "success",
+                  result: {
+                    type: "object",
+                    value: [
+                      ["status", { type: "string", value: "ok" }],
+                      ["x", { type: "number", value: 120 }],
+                      ["y", { type: "number", value: 240 }],
+                      ["valueLength", { type: "number", value: Array.from(inputValue).length }],
+                      ["tagName", { type: "string", value: "input" }],
+                    ],
+                  },
+                });
+              } else if (fn.includes("w: Math.max(100")) {
+                reply({
+                  type: "success",
+                  result: {
+                    type: "object",
+                    value: [
+                      ["w", { type: "number", value: 1024 }],
+                      ["h", { type: "number", value: 768 }],
+                    ],
+                  },
+                });
+              } else if (fn.includes("docHidden:")) {
+                reply({
+                  type: "success",
+                  result: {
+                    type: "object",
+                    value: [
+                      ["sx", { type: "number", value: 0 }],
+                      ["sy", { type: "number", value: scrollY }],
+                      ["docHidden", { type: "boolean", value: docHidden }],
+                    ],
+                  },
+                });
+              } else if (fn.includes("document.readyState")) {
+                reply({ type: "success", result: { type: "string", value: "complete" } });
+              } else if (fn.includes("desired ===")) {
+                reply({ type: "success", result: { type: "boolean", value: true } });
+              } else {
+                reply({
+                  type: "success",
+                  result: {
+                    type: "object",
+                    value: [
+                      ["ok", { type: "boolean", value: true }],
+                      ["title", { type: "string", value: "Fake Likes" }],
+                      ["url", { type: "string", value: "https://x.com/jv/likes" }],
+                      ["text", { type: "string", value: "Visible page body text" }],
+                    ],
+                  },
+                });
+              }
+              break;
+            }
+            default:
+              conn.write(
+                encodeFrame(
+                  JSON.stringify({ type: "error", id: cmd.id, error: "unknown command", message: cmd.method }),
+                ),
+              );
+          }
+        }
+      });
+    });
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      resolve((server.address() as { port: number }).port);
+    });
+  });
+
+  return {
+    port,
+    wsUrl: `ws://127.0.0.1:${port}/session`,
+    recorded,
+    tabs,
+    broadcast,
+    delayedCreateArrived,
+    releaseDelayedCreate: () => releaseDelayedCreate?.(),
+    delayedSubscribeArrived,
+    releaseDelayedSubscribe: () => releaseDelayedSubscribe?.(),
+    async close() {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
+    },
+  };
+}
+
+describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi mapping, races, reaper)", () => {
+  const tempDirs: string[] = [];
+  const fakeServers: Array<{ close: () => Promise<void> }> = [];
+  const spawnedPidsToClean: number[] = [];
+
+  afterEach(async () => {
+    await sessionManager.destroyAll();
+    while (fakeServers.length > 0) {
+      await fakeServers.pop()!.close();
+    }
+    while (spawnedPidsToClean.length > 0) {
+      const pid = spawnedPidsToClean.pop()!;
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        // Already gone
+      }
+    }
+    while (tempDirs.length > 0) {
+      await rm(tempDirs.pop()!, { recursive: true, force: true });
+    }
+    protectedRealFirefoxPids.clear();
+  });
+
+  it("enforces 127.0.0.1-only WebSocket URLs", () => {
+    expect(validateLoopbackWsUrl("ws://127.0.0.1:9222/session")).toBe("ws://127.0.0.1:9222/session");
+    expect(validateLoopbackWsUrl("ws://127.0.0.1:9222")).toBe("ws://127.0.0.1:9222/session");
+    expect(() => validateLoopbackWsUrl("ws://localhost:9222/session")).toThrow(/only to 127\.0\.0\.1/);
+    expect(() => validateLoopbackWsUrl("ws://0.0.0.0:9222/session")).toThrow(/only to 127\.0\.0\.1/);
+    expect(() => validateLoopbackWsUrl("ws://[::1]:9222/session")).toThrow(/only to 127\.0\.0\.1/);
+    expect(() => validateLoopbackWsUrl("ws://192.168.1.10:9222/session")).toThrow(/only to 127\.0\.0\.1/);
+    expect(() => validateLoopbackWsUrl("http://127.0.0.1:9222/session")).toThrow(/ws:\/\//);
+  });
+
+  it("discovers BiDi endpoint from profiles.ini + WebDriverBiDiServer.json and rejects non-127.0.0.1 hosts", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bp-ff-profiles-"));
+    tempDirs.push(root);
+    const profA = join(root, "Profiles", "aaaa.default");
+    const profB = join(root, "Profiles", "bbbb.default-release");
+    await mkdir(profA, { recursive: true });
+    await mkdir(profB, { recursive: true });
+
+    await writeFile(
+      join(root, "profiles.ini"),
+      ["[Profile0]", "Name=default", "IsRelative=1", "Path=Profiles/aaaa.default", "", "[Profile1]", "Name=release", "IsRelative=1", "Path=Profiles/bbbb.default-release"].join("\n"),
+    );
+    expect(parseProfilesIni(await readFile(join(root, "profiles.ini"), "utf8"), root)).toEqual([
+      profA,
+      profB,
+    ]);
+
+    await writeFile(join(profA, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: 51111 }));
+    await writeFile(join(profB, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: 52222 }));
+    await writeFile(join(profB, ".parentlock"), "");
+
+    const urls = await discoverBidiWsUrls({}, root);
+    expect(urls[0]).toBe("ws://127.0.0.1:52222/session");
+    expect(urls[1]).toBe("ws://127.0.0.1:51111/session");
+    expect(urls).toContain("ws://127.0.0.1:9222/session");
+
+    await writeFile(join(profB, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "0.0.0.0", ws_port: 52222 }));
+    await expect(discoverBidiWsUrls({ profileDir: profB }, root)).rejects.toThrow(/Refusing non-loopback/);
+  });
+
+  it("never relaunches Firefox without explicit --relaunch and gives a clear relaunch hint", async () => {
+    const emptyProfile = await mkdtemp(join(tmpdir(), "bp-ff-nop-"));
+    tempDirs.push(emptyProfile);
+    const requestGracefulQuit = vi.fn();
+    const startFirefoxBackground = vi.fn();
+
+    await expect(
+      connectRealFirefox(
+        { sessionName: "x-likes", profileDir: emptyProfile },
+        undefined,
+        {
+          findRunningFirefoxPids: async () => [42424],
+          findProfileOwnerPids: async () => [42424],
+          requestGracefulQuit,
+          startFirefoxBackground,
+        },
+      ),
+    ).rejects.toThrow(/Firefox is running without WebDriver BiDi enabled[\s\S]*--relaunch/);
+
+    // When a different profile is running (profileOwnerPids is empty), reports that target profile is not running
+    await expect(
+      connectRealFirefox(
+        { sessionName: "x-likes", profileDir: emptyProfile },
+        undefined,
+        {
+          findRunningFirefoxPids: async () => [42424],
+          findProfileOwnerPids: async () => [],
+          requestGracefulQuit,
+          startFirefoxBackground,
+        },
+      ),
+    ).rejects.toThrow(/Firefox is not running with --remote-debugging-port[\s\S]*--relaunch/);
+
+    expect(requestGracefulQuit).not.toHaveBeenCalled();
+    expect(startFirefoxBackground).not.toHaveBeenCalled();
+  });
+
+  it("requests native graceful quit, arms one-shot session restore, and restarts in background when --relaunch is set", async () => {
+    const prof = await mkdtemp(join(tmpdir(), "bp-ff-relaunch-"));
+    tempDirs.push(prof);
+    await writeFile(join(prof, "sessionstore.jsonlz4"), "fake-lz4");
+
+    let alive = true;
+    const requestGracefulQuit = vi.fn(async () => {
+      alive = false;
+    });
+    let srv: Awaited<ReturnType<typeof startFakeBidiServer>> | undefined;
+    const startFirefoxBackground = vi.fn(async () => {
+      srv = await startFakeBidiServer();
+      fakeServers.push(srv);
+      await writeFile(join(prof, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srv.port }));
+    });
+
+    const session = await connectRealFirefox(
+      { sessionName: "x-relaunch", profileDir: prof, relaunch: true, startupTimeoutMs: 5000 },
+      undefined,
+      {
+        findRunningFirefoxPids: async () => [51515, 62626], // 62626 is an unrelated profile!
+        findProfileOwnerPids: async () => [51515],
+        requestGracefulQuit,
+        isPidAlive: () => alive,
+        startFirefoxBackground,
+      },
+    );
+
+    // Only the target profile's owner (51515) was quit; unrelated 62626 was untouched!
+    expect(requestGracefulQuit).toHaveBeenCalledTimes(1);
+    expect(requestGracefulQuit).toHaveBeenCalledWith(51515);
+    // One-shot session restoration was armed in prefs.js
+    const prefsText = await readFile(join(prof, "prefs.js"), "utf8");
+    expect(prefsText).toContain('user_pref("browser.sessionstore.resume_session_once", true);');
+    expect(startFirefoxBackground).toHaveBeenCalledTimes(1);
+    expect(session.sessionId).toBe("fake-bidi-session-1");
+    expect(protectedRealFirefoxPids.has(99991)).toBe(true);
+    await session.close();
+  });
+
+  it("never quits unrelated running profiles on --firefox-profile --relaunch and refuses ambiguous default --relaunch", async () => {
+    const targetProf = await mkdtemp(join(tmpdir(), "bp-ff-unopened-prof-"));
+    const rootDir = await mkdtemp(join(tmpdir(), "bp-ff-ambig-root-"));
+    tempDirs.push(targetProf, rootDir);
+
+    const requestGracefulQuit = vi.fn();
+    let srv: Awaited<ReturnType<typeof startFakeBidiServer>> | undefined;
+    const startFirefoxBackground = vi.fn(async () => {
+      srv = await startFakeBidiServer();
+      fakeServers.push(srv);
+      await writeFile(join(targetProf, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srv.port }));
+    });
+
+    // Target profile is NOT running (findProfileOwnerPids => []), while personal Firefox (8800) IS running:
+    const s = await connectRealFirefox(
+      { sessionName: "isolated", profileDir: targetProf, relaunch: true, startupTimeoutMs: 5000 },
+      undefined,
+      {
+        findRunningFirefoxPids: async () => [8800],
+        findProfileOwnerPids: async () => [],
+        requestGracefulQuit,
+        startFirefoxBackground,
+      },
+    );
+    expect(requestGracefulQuit).not.toHaveBeenCalled();
+    await s.close();
+
+    // When --firefox-profile is omitted and multiple Firefox instances are running, --relaunch refuses ambiguously:
+    await expect(
+      connectRealFirefox(
+        { sessionName: "ambig", relaunch: true, startupTimeoutMs: 2000 },
+        undefined,
+        {
+          firefoxProfilesRoot: rootDir,
+          findRunningFirefoxPids: async () => [8800, 8801],
+          findProfileOwnerPids: async () => [],
+          requestGracefulQuit,
+          startFirefoxBackground,
+        },
+      ),
+    ).rejects.toThrow(/multiple Firefox instances are running/);
+    expect(requestGracefulQuit).not.toHaveBeenCalled();
+  });
+
+  it("pins new-tab navigation to newCtx even if a concurrent tabs switch mutates activeContext", async () => {
+    const srv = await startFakeBidiServer({
+      initialTabs: [{ context: "jv-tab-1", url: "https://mail.google.com/" }],
+      delaySubscribeContext: "bp-tab-2",
+    });
+    fakeServers.push(srv);
+
+    await actions.sessionCreate({ name: "rf-switch-race", type: "real-firefox", wsUrl: srv.wsUrl });
+
+    // Start creating a new tab with URL while pausing on its session.subscribe step
+    const newTabPromise = actions.browserTabs({
+      session: "rf-switch-race",
+      action: "new",
+      url: "https://x.com/jv/likes",
+    });
+    await srv.delayedSubscribeArrived;
+
+    // Concurrently switch activeContext to index 0 (jv-tab-1) before newTabPromise reaches navigate!
+    await actions.browserTabs({ session: "rf-switch-race", action: "switch", index: 0 });
+    srv.releaseDelayedSubscribe();
+    await newTabPromise;
+
+    // Navigation MUST have targeted bp-tab-2, leaving jv-tab-1 at https://mail.google.com/!
+    const navCmd = srv.recorded.find((c) => c.method === "browsingContext.navigate");
+    expect(navCmd?.params.context).toBe("bp-tab-2");
+    expect(srv.tabs.find((t) => t.context === "jv-tab-1")?.url).toBe("https://mail.google.com/");
+    expect(srv.tabs.find((t) => t.context === "bp-tab-2")?.url).toBe("https://x.com/jv/likes");
+  });
+
+  it("re-launches the exact inferred non-default profile on ephemeral port 0 and constrains discovery to it", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "bp-ff-inferred-root-"));
+    tempDirs.push(rootDir);
+    const profA = join(rootDir, "Profiles", "aaaa.default-release");
+    const profB = join(rootDir, "Profiles", "bbbb.work-custom");
+    await mkdir(profA, { recursive: true });
+    await mkdir(profB, { recursive: true });
+    await writeFile(
+      join(rootDir, "profiles.ini"),
+      [
+        "[Install1111]",
+        "Default=Profiles/aaaa.default-release",
+        "Locked=1",
+        "",
+        "[Profile0]",
+        "Name=default-release",
+        "IsRelative=1",
+        "Path=Profiles/aaaa.default-release",
+        "Default=1",
+        "",
+        "[Profile1]",
+        "Name=work-custom",
+        "IsRelative=1",
+        "Path=Profiles/bbbb.work-custom",
+      ].join("\n"),
+    );
+    expect(resolveDefaultProfileFromIni(await readFile(join(rootDir, "profiles.ini"), "utf8"), rootDir)).toBe(profA);
+    await writeFile(join(profB, "sessionstore.jsonlz4"), "saved-b");
+
+    // Put a decoy server on profA that only appears AFTER relaunch starts, ensuring discovery is
+    // strictly constrained to profB (the profile that was actually running before --relaunch)!
+    let srvA: Awaited<ReturnType<typeof startFakeBidiServer>> | undefined;
+    let srvB: Awaited<ReturnType<typeof startFakeBidiServer>> | undefined;
+    let alive = true;
+    const requestGracefulQuit = vi.fn(async () => {
+      alive = false;
+    });
+    const startFirefoxBackground = vi.fn(async (_app: string, port: number, launchedProf?: string) => {
+      expect(port).toBe(0);
+      expect(launchedProf).toBe(profB);
+      srvA = await startFakeBidiServer({ initialTabs: [{ context: "wrong-a", url: "https://wrong.example/" }] });
+      srvB = await startFakeBidiServer({ initialTabs: [{ context: "right-b", url: "https://right.example/" }] });
+      fakeServers.push(srvA, srvB);
+      await writeFile(join(profB, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srvB.port }));
+      await writeFile(join(profA, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srvA.port }));
+      const future = new Date(Date.now() + 10_000);
+      await utimes(join(profA, "WebDriverBiDiServer.json"), future, future);
+    });
+
+    const s = await connectRealFirefox(
+      { sessionName: "inferred-b", relaunch: true, startupTimeoutMs: 5000 },
+      undefined,
+      {
+        firefoxProfilesRoot: rootDir,
+        findRunningFirefoxPids: async () => [7702],
+        findProfileOwnerPids: async (dir) => (dir === profB ? [7702] : []),
+        requestGracefulQuit,
+        isPidAlive: () => alive,
+        startFirefoxBackground,
+      },
+    );
+
+    expect(startFirefoxBackground).toHaveBeenCalledWith("/Applications/Firefox.app", 0, profB);
+    expect(await readFile(join(profB, "prefs.js"), "utf8")).toContain(
+      'user_pref("browser.sessionstore.resume_session_once", true);',
+    );
+    expect(s.wsUrl).toBe(srvB!.wsUrl);
+    await s.close();
+  });
+
+  it("passes -n to macOS open when launching an explicit profile directory", async () => {
+    if (process.platform !== "darwin") return;
+    const binDir = await mkdtemp(join(tmpdir(), "bp-ff-open-"));
+    const profDir = await mkdtemp(join(tmpdir(), "bp-ff-open-prof-"));
+    tempDirs.push(binDir, profDir);
+    const argsOut = join(binDir, "open-args.json");
+    const fakeOpen = join(binDir, "fake-open");
+    await writeFile(
+      fakeOpen,
+      `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(argsOut)}, JSON.stringify(process.argv.slice(2)));\n`,
+    );
+    await chmod(fakeOpen, 0o755);
+
+    await defaultStartFirefoxBackground("/Applications/Firefox.app", 0, profDir, [], fakeOpen);
+    const withProfileArgs = JSON.parse(await readFile(argsOut, "utf8")) as string[];
+    expect(withProfileArgs).toEqual([
+      "-g",
+      "-n",
+      "-a",
+      "/Applications/Firefox.app",
+      "--args",
+      "--remote-debugging-port",
+      "0",
+      "-profile",
+      profDir,
+      "-no-remote",
+    ]);
+
+    await defaultStartFirefoxBackground("/Applications/Firefox.app", 9222, undefined, [], fakeOpen);
+    const defaultArgs = JSON.parse(await readFile(argsOut, "utf8")) as string[];
+    expect(defaultArgs).toEqual([
+      "-g",
+      "-a",
+      "/Applications/Firefox.app",
+      "--args",
+      "--remote-debugging-port",
+      "9222",
+    ]);
+  });
+
+  it("pins fillForm to a single tab context even if a concurrent tabs switch mutates activeContext mid-fill", async () => {
+    let switchedDuringFirstField = false;
+    let triggerSwitch: (() => Promise<void>) | undefined;
+    const srv = await startFakeBidiServer({
+      initialTabs: [{ context: "jv-tab-1", url: "https://mail.google.com/" }],
+      onCommand(cmd) {
+        // Right when field 1's keyboard input arrives, trigger a concurrent switch to jv-tab-1
+        if (
+          cmd.method === "input.performActions" &&
+          !switchedDuringFirstField &&
+          Array.isArray(cmd.params.actions) &&
+          (cmd.params.actions[0] as { type?: string } | undefined)?.type === "key"
+        ) {
+          switchedDuringFirstField = true;
+          void triggerSwitch?.();
+        }
+        return undefined;
+      },
+    });
+    fakeServers.push(srv);
+
+    await actions.sessionCreate({ name: "rf-fill-race", type: "real-firefox", wsUrl: srv.wsUrl });
+    triggerSwitch = async () => {
+      await actions.browserTabs({ session: "rf-fill-race", action: "switch", index: 0 });
+    };
+
+    await actions.browserFillForm({
+      session: "rf-fill-race",
+      fields: [
+        { selector: "#field-1", value: "alpha" },
+        { selector: "#field-2", value: "beta" },
+      ],
+    });
+
+    const inputContexts = srv.recorded
+      .filter((c) => c.method === "input.performActions")
+      .map((c) => c.params.context);
+    expect(inputContexts.length).toBeGreaterThanOrEqual(4);
+    expect(new Set(inputContexts)).toEqual(new Set(["bp-tab-1"]));
+  });
+
+  it("redacts query strings, fragments, and credentials in real-firefox session and tab listings", async () => {
+    const srv = await startFakeBidiServer({
+      initialTabs: [{ context: "jv-oauth-tab", url: "https://example.com/oauth/cb?code=LIVE_SECRET&state=XYZ#frag" }],
+    });
+    fakeServers.push(srv);
+
+    await actions.sessionCreate({ name: "rf-redact", type: "real-firefox", wsUrl: srv.wsUrl });
+    await actions.browserNavigate({
+      session: "rf-redact",
+      url: "https://x.com/jv/likes?token=PRIVATE_TOK#top",
+    });
+
+    expect(sessionManager.list()[0]?.url).toBe("https://x.com/jv/likes");
+    const sessList = await actions.sessionList();
+    expect(sessList.text).toContain("https://x.com/jv/likes");
+    expect(sessList.text).not.toContain("PRIVATE_TOK");
+    expect(sessList.text).not.toContain("#top");
+
+    const tabsList = await actions.browserTabs({ session: "rf-redact", action: "list" });
+    expect(tabsList.text).toContain("0: https://example.com/oauth/cb");
+    expect(tabsList.text).toContain("1: https://x.com/jv/likes [active] (bp)");
+    expect(tabsList.text).not.toContain("LIVE_SECRET");
+    expect(tabsList.text).not.toContain("PRIVATE_TOK");
+    expect(JSON.stringify(tabsList.data)).not.toContain("LIVE_SECRET");
+    expect(JSON.stringify(tabsList.data)).not.toContain("PRIVATE_TOK");
+
+    // Refusing to close a user-owned tab must also redact its URL
+    await expect(actions.browserTabs({ session: "rf-redact", action: "close", index: 0 })).rejects.toThrow(
+      /https:\/\/example\.com\/oauth\/cb\): tab was not opened by this bp session/,
+    );
+    await expect(actions.browserTabs({ session: "rf-redact", action: "close", index: 0 })).rejects.not.toThrow(
+      /LIVE_SECRET/,
+    );
+
+    const switched = await actions.browserTabs({ session: "rf-redact", action: "switch", index: 0 });
+    expect(switched.text).toBe("Switched to tab 0: https://example.com/oauth/cb");
+    expect(switched.text).not.toContain("LIVE_SECRET");
+  });
+
+  it("double-forks binary launches so relaunched Firefox is never owned or reaped by the daemon reaper", async () => {
+    const binDir = await mkdtemp(join(tmpdir(), "bp-ff-bin-"));
+    tempDirs.push(binDir);
+    const pidFile = join(binDir, "launched.pid");
+    const fakeFirefoxBin = join(binDir, "fake-firefox");
+    await writeFile(
+      fakeFirefoxBin,
+      `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\nexec sleep 60\n`,
+    );
+    await chmod(fakeFirefoxBin, 0o755);
+
+    await defaultStartFirefoxBackground(fakeFirefoxBin, 9222);
+
+    let launchedPid = 0;
+    for (let i = 0; i < 40; i++) {
+      try {
+        launchedPid = Number((await readFile(pidFile, "utf8")).trim());
+        if (launchedPid > 0) break;
+      } catch {
+        // Wait for script to write pid
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(launchedPid).toBeGreaterThan(0);
+    spawnedPidsToClean.push(launchedPid);
+
+    // Simulate a periodic reaper pass while session is open AND after session destruction
+    const procs = await listProcesses();
+    const launchedProc = procs.find((p) => p.pid === launchedPid);
+    expect(launchedProc).toBeDefined();
+    expect(launchedProc!.ppid).not.toBe(process.pid);
+
+    const ledgerDuring = updateLedger([], procs, process.pid, new Date(), protectedRealFirefoxPids);
+    expect(ledgerDuring.map((e) => e.pid)).not.toContain(launchedPid);
+    const orphansAfterDestroy = findOrphans(ledgerDuring, procs, process.pid, false, protectedRealFirefoxPids);
+    expect(orphansAfterDestroy.map((p) => p.pid)).not.toContain(launchedPid);
+  });
+
+  it("drains concurrent in-flight browsingContext.create during close() so no bp tab escapes cleanup", async () => {
+    const srv = await startFakeBidiServer({
+      initialTabs: [{ context: "jv-tab-1", url: "https://x.com/home" }],
+      delayCreateTabNumber: 2,
+    });
+    fakeServers.push(srv);
+
+    await actions.sessionCreate({ name: "rf-race", type: "real-firefox", wsUrl: srv.wsUrl });
+
+    // Start creating a second tab whose browsingContext.create reply is held by the server
+    const newTabPromise = actions.browserTabs({ session: "rf-race", action: "new", url: "https://x.com/likes" });
+    await srv.delayedCreateArrived;
+
+    // Destroy the session while browsingContext.create for bp-tab-2 is still in flight
+    const destroyPromise = actions.sessionDestroy({ name: "rf-race" });
+    await new Promise((r) => setTimeout(r, 30));
+    srv.releaseDelayedCreate();
+
+    await expect(newTabPromise).rejects.toThrow(/closing|closed/i);
+    await destroyPromise;
+
+    // Both bp-tab-1 and bp-tab-2 were closed; only jv-tab-1 remains, and session.end came AFTER both closes!
+    expect(srv.tabs.map((t) => t.context)).toEqual(["jv-tab-1"]);
+    const closeIndices = srv.recorded
+      .map((c, idx) => ({ c, idx }))
+      .filter(({ c }) => c.method === "browsingContext.close");
+    const endIdx = srv.recorded.findIndex((c) => c.method === "session.end");
+    expect(closeIndices.map(({ c }) => c.params.context)).toEqual(["bp-tab-1", "bp-tab-2"]);
+    expect(endIdx).toBeGreaterThan(closeIndices[1].idx);
+  });
+
+  it("maps bp actions onto BiDi purely via input.performActions, isolates tab ownership, and forbids storage save/load", async () => {
+    const srv = await startFakeBidiServer({
+      initialTabs: [
+        { context: "jv-tab-mail", url: "https://mail.google.com/" },
+        { context: "jv-tab-x", url: "https://x.com/home" },
+      ],
+    });
+    fakeServers.push(srv);
+
+    const createRes = await actions.sessionCreate({
+      name: "rf",
+      type: "real-firefox",
+      wsUrl: srv.wsUrl,
+    });
+    expect(createRes.text).toContain("Created real-firefox session 'rf'");
+
+    const createCmd = srv.recorded.find((c) => c.method === "browsingContext.create");
+    expect(createCmd?.params).toEqual({ type: "tab", background: true });
+    expect(srv.recorded.some((c) => c.method === "browsingContext.activate")).toBe(false);
+
+    await actions.browserNavigate({ session: "rf", url: "https://x.com/jv/likes" });
+    const snap = await actions.browserSnapshot({ session: "rf" });
+    expect(snap.text).toContain("[ref=e2]");
+    expect(snap.text).toContain("[ref=e3]");
+
+    const txt = await actions.browserText({ session: "rf" });
+    expect(txt.text).toBe("Visible page body text");
+
+    await actions.browserClick({ session: "rf", selector: "@e2" });
+    await actions.browserType({ session: "rf", selector: "@e3", text: "bidi-query", submit: true });
+    await actions.browserPressKey({ session: "rf", key: "Shift+Tab" });
+    const scrollRes = await actions.browserScroll({ session: "rf", direction: "down", amount: 450 });
+    expect(scrollRes.text).toContain("Scrolled (0, 450) to (0, 450)");
+
+    // Confirm scroll never invokes JS window.scrollBy / element.scrollBy
+    const callFnScripts = srv.recorded
+      .filter((c) => c.method === "script.callFunction")
+      .map((c) => String(c.params.functionDeclaration));
+    expect(callFnScripts.some((s) => s.includes("scrollBy"))).toBe(false);
+    expect(callFnScripts.some((s) => s.includes(".select()"))).toBe(false);
+
+    const evalRes = await actions.browserEvaluate({ session: "rf", script: "state()" });
+    expect(evalRes.data).toEqual({
+      clicked: 2,
+      typed: "bidi-query",
+      scrollY: 450,
+    });
+
+    const shot = await actions.browserTakeScreenshot({ session: "rf", fullPage: true });
+    expect(shot.image?.mimeType).toBe("image/png");
+    expect(shot.image?.base64.length).toBeGreaterThan(20);
+    const shotCmd = srv.recorded.find((c) => c.method === "browsingContext.captureScreenshot");
+    expect(shotCmd?.params.origin).toBe("document");
+
+    const bpCtx = String(srv.tabs.find((t) => t.context.startsWith("bp-tab-"))?.context ?? "");
+    srv.broadcast({
+      type: "event",
+      method: "log.entryAdded",
+      params: { source: { context: "jv-tab-mail" }, method: "log", text: "secret-user-tab-log", timestamp: 1 },
+    });
+    srv.broadcast({
+      type: "event",
+      method: "log.entryAdded",
+      params: { source: { context: bpCtx }, method: "info", text: "bp-owned-tab-log", timestamp: 2 },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const logs = await actions.browserConsoleMessages({ session: "rf" });
+    expect(logs.text).toContain("bp-owned-tab-log");
+    expect(logs.text).not.toContain("secret-user-tab-log");
+
+    const tabList = await actions.browserTabs({ session: "rf", action: "list" });
+    expect(tabList.text).toContain("https://mail.google.com/");
+    await expect(actions.browserTabs({ session: "rf", action: "close", index: 0 })).rejects.toThrow(
+      /Refusing to close tab 0/,
+    );
+    await actions.browserTabs({ session: "rf", action: "new", url: "https://x.com/explore" });
+    expect(srv.tabs).toHaveLength(4);
+
+    const backRes = await actions.browserNavigateBack({ session: "rf" });
+    expect(backRes.text).toContain("http://127.0.0.1:8080/prev");
+
+    await expect(actions.storageSave({ session: "rf", domain: "x.com" })).rejects.toThrow(
+      /storage_save is not supported for real-firefox/,
+    );
+    await expect(actions.storageLoad({ name: "rf2", domain: "x.com", type: "real-firefox" })).rejects.toThrow(
+      /storage_load is not supported for real-firefox/,
+    );
+
+    await expect(actions.browserResize({ session: "rf", width: 800, height: 600 })).rejects.toThrow(
+      /browser_resize is not supported for real-firefox sessions/,
+    );
+    await expect(actions.browserEmulateMedia({ session: "rf", colorScheme: "dark" })).rejects.toThrow(
+      /browser_emulate_media is not supported for real-firefox sessions/,
+    );
+    await expect(actions.browserDrag({ session: "rf", sourceSelector: "#a", targetSelector: "#b" })).rejects.toThrow(
+      /browser_drag is not supported for real-firefox sessions/,
+    );
+    await expect(actions.browserSelectOption({ session: "rf", selector: "select", value: "1" })).rejects.toThrow(
+      /browser_select_option is not supported for real-firefox sessions/,
+    );
+    await expect(actions.browserFileUpload({ session: "rf", selector: "#f", files: ["/tmp/a"] })).rejects.toThrow(
+      /browser_file_upload is not supported for real-firefox sessions/,
+    );
+    await expect(actions.browserHandleDialog({ session: "rf", action: "accept" })).rejects.toThrow(
+      /browser_handle_dialog is not supported for real-firefox sessions/,
+    );
+    await expect(actions.browserDownloads({ session: "rf" })).rejects.toThrow(
+      /browser_downloads is not supported for real-firefox sessions/,
+    );
+    await expect(actions.browserClick({ session: "rf", selector: "#btn", frame: "iframe#x" })).rejects.toThrow(
+      /iframe --frame scoping is not supported for real-firefox sessions/,
+    );
+
+    await actions.sessionDestroy({ name: "rf" });
+    expect(srv.tabs.map((t) => t.context)).toEqual(["jv-tab-mail", "jv-tab-x"]);
+    expect(srv.recorded.some((c) => c.method === "session.end")).toBe(true);
+  });
+
+  it("raises a clear error when BiDi wheel input is ignored on an inactive background tab without calling scrollBy", async () => {
+    const srv = await startFakeBidiServer({ docHidden: true });
+    fakeServers.push(srv);
+
+    await actions.sessionCreate({ name: "rf-bg", type: "real-firefox", wsUrl: srv.wsUrl });
+    await expect(actions.browserScroll({ session: "rf-bg", direction: "down", amount: 500 })).rejects.toThrow(
+      /Firefox tab is in the background[\s\S]*window\.scrollBy/,
+    );
+  });
+
+  it("deserializes BiDi RemoteValues and builds key chords cleanly", () => {
+    expect(deserializeBidiValue({ type: "undefined" })).toBeUndefined();
+    expect(deserializeBidiValue({ type: "null" })).toBeNull();
+    expect(deserializeBidiValue({ type: "number", value: "-0" })).toBe(0);
+    expect(deserializeBidiValue({ type: "number", value: "NaN" })).toBeNull();
+    expect(deserializeBidiValue({ type: "bigint", value: "42" })).toBe("42n");
+    expect(
+      deserializeBidiValue({
+        type: "object",
+        value: [
+          ["ok", { type: "boolean", value: true }],
+          ["items", { type: "array", value: [{ type: "string", value: "a" }] }],
+        ],
+      }),
+    ).toEqual({ ok: true, items: ["a"] });
+
+    expect(buildKeyChordActions("Shift+Tab")).toEqual([
+      { type: "keyDown", value: "\uE008" },
+      { type: "keyDown", value: "\uE004" },
+      { type: "keyUp", value: "\uE004" },
+      { type: "keyUp", value: "\uE008" },
+    ]);
+  });
+});

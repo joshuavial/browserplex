@@ -2,6 +2,7 @@
 import net from "node:net";
 import { promises as fs } from "node:fs";
 import { sessionManager } from "../core/sessions.js";
+import { protectedRealFirefoxPids } from "../core/real-firefox.js";
 import { actionDispatch } from "../core/dispatch.js";
 import { formatDuration } from "../core/actions.js";
 import {
@@ -128,7 +129,9 @@ async function handleRequest(line: string): Promise<DaemonResponse> {
     } finally {
       if (target) sessionManager.touch(target);
     }
-    if (req.tool === "session_create" || req.tool === "storage_load") await recordChildren();
+    if ((req.tool === "session_create" || req.tool === "storage_load") && req.args?.type !== "real-firefox") {
+      await recordChildren();
+    }
     return {
       id,
       ok: true,
@@ -238,13 +241,13 @@ async function reapOnce(): Promise<void> {
     }
 
     const procs = await listProcesses();
-    const ledger = updateLedger(await readLedger(LEDGER), procs, process.pid);
+    const ledger = updateLedger(await readLedger(LEDGER), procs, process.pid, new Date(), protectedRealFirefoxPids);
     const busy = sessionManager.list().length > 0 || inFlight > 0;
-    for (const orphan of findOrphans(ledger, procs, process.pid, busy)) {
+    for (const orphan of findOrphans(ledger, procs, process.pid, busy, protectedRealFirefoxPids)) {
       const pids = await killTree(orphan, procs);
       log(`reaped orphan bp process ${orphan.pid} (+${pids.length - 1} descendants): ${orphan.command.slice(0, 160)}`);
     }
-    await writeLedger(LEDGER, updateLedger(ledger, await listProcesses(), process.pid));
+    await writeLedger(LEDGER, updateLedger(ledger, await listProcesses(), process.pid, new Date(), protectedRealFirefoxPids));
   } catch (e) {
     log(`reaper pass failed: ${e instanceof Error ? e.message : String(e)}`);
   } finally {
@@ -258,7 +261,10 @@ async function reapOnce(): Promise<void> {
 /** Record this daemon's child processes (the browsers/apps it just launched) in the ledger. */
 async function recordChildren(): Promise<void> {
   try {
-    await writeLedger(LEDGER, updateLedger(await readLedger(LEDGER), await listProcesses(), process.pid));
+    await writeLedger(
+      LEDGER,
+      updateLedger(await readLedger(LEDGER), await listProcesses(), process.pid, new Date(), protectedRealFirefoxPids),
+    );
   } catch (e) {
     log(`could not record child processes: ${e instanceof Error ? e.message : String(e)}`);
   }

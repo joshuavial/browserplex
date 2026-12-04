@@ -20,6 +20,7 @@
     "test:watch": "vitest",
     "test:unit": "vitest run src/__tests__/sessions.test.ts",
     "test:integration": "vitest run src/__tests__/integration.test.ts",
+    "test:real-firefox": "REAL_FIREFOX_TEST=1 vitest run src/__tests__/real-firefox-live.test.ts",
     "prepublishOnly": "npm run build && npm test"
   },
   "keywords": [

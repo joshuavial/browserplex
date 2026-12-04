@@ -62,7 +62,7 @@ export class DaemonClient {
   async connect(): Promise<void> {
     if (this.socket) return;
     let spawned = false;
-    for (let attempt = 0; attempt < 30; attempt++) {
+    for (let attempt = 0; attempt < 150; attempt++) {
       try {
         this.socket = await this.tryConnect();
         this.attachHandlers(this.socket);

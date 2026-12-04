@@ -1,30 +1,51 @@
 import { chromium, firefox, webkit, _electron, type Browser, type BrowserContext, type Page, type ElectronApplication } from 'playwright';
-import type { BrowserSession, BrowserType, SessionInfo, ConsoleMessage, NetworkRequest, DownloadRecord, ChromiumLaunchOptions, ElectronLaunchOptions, TauriLaunchOptions } from './types.js';
+import type { BrowserSession, BrowserType, SessionInfo, ConsoleMessage, NetworkRequest, DownloadRecord, ChromiumLaunchOptions, ElectronLaunchOptions, TauriLaunchOptions, RealFirefoxLaunchOptions } from './types.js';
 import { launchTauri, type TauriSession } from './tauri.js';
+import { connectRealFirefox, type RealFirefoxSession } from './real-firefox.js';
 import { redactInventoryUrl } from './url.js';
+
+type LaunchOptions = ChromiumLaunchOptions | ElectronLaunchOptions | TauriLaunchOptions | RealFirefoxLaunchOptions;
 
 class SessionManager {
   private sessions: Map<string, BrowserSession> = new Map();
 
-  async create(name: string, type: BrowserType = 'chromium', headless: boolean = true, launch?: ChromiumLaunchOptions | ElectronLaunchOptions | TauriLaunchOptions): Promise<BrowserSession> {
+  async create(name: string, type: BrowserType = 'chromium', headless: boolean = true, launch?: LaunchOptions): Promise<BrowserSession> {
     return this.createWithStorage(name, type, headless, undefined, launch);
   }
 
-  async createWithStorage(name: string, type: BrowserType = 'chromium', headless: boolean = true, storageState?: object, launch?: ChromiumLaunchOptions | ElectronLaunchOptions | TauriLaunchOptions): Promise<BrowserSession> {
+  async createWithStorage(name: string, type: BrowserType = 'chromium', headless: boolean = true, storageState?: object, launch?: LaunchOptions): Promise<BrowserSession> {
     if (this.sessions.has(name)) {
       throw new Error(`Session '${name}' already exists`);
     }
 
-    let browser: Browser | BrowserContext | ElectronApplication | TauriSession;
+    if (type === 'real-firefox' && storageState !== undefined) {
+      throw new Error(
+        "storage_load is not supported for real-firefox sessions (real-firefox never imports or stores cookies, storage state, or credentials)",
+      );
+    }
+
+    let browser: Browser | BrowserContext | ElectronApplication | TauriSession | RealFirefoxSession;
     let context: BrowserContext;
     let page: Page;
     let tauri: TauriSession | undefined;
+    let realFirefox: RealFirefoxSession | undefined;
+
+    const consoleMessages: ConsoleMessage[] = [];
+    const networkRequests: NetworkRequest[] = [];
+    const downloads: DownloadRecord[] = [];
+    let nextDownloadId = 1;
 
     // Context options with optional storage state
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const contextOptions = { acceptDownloads: true, ...(storageState ? { storageState: storageState as any } : {}) };
 
-    if (type === 'tauri') {
+    if (type === 'real-firefox') {
+      const ffLaunch = (launch as RealFirefoxLaunchOptions | undefined) ?? {};
+      realFirefox = await connectRealFirefox({ ...ffLaunch, sessionName: name }, { consoleMessages, networkRequests });
+      browser = realFirefox;
+      context = undefined as unknown as BrowserContext;
+      page = undefined as unknown as Page;
+    } else if (type === 'tauri') {
       tauri = await launchTauri(launch as TauriLaunchOptions | undefined);
       browser = tauri;
       context = undefined as unknown as BrowserContext;
@@ -78,12 +99,7 @@ class SessionManager {
       throw new Error(`Unknown browser type: ${type}`);
     }
 
-    const consoleMessages: ConsoleMessage[] = [];
-    const networkRequests: NetworkRequest[] = [];
-    const downloads: DownloadRecord[] = [];
-    let nextDownloadId = 1;
-
-    if (type !== 'tauri') {
+    if (type !== 'tauri' && type !== 'real-firefox') {
       // Set up console message listener
       page.on('console', (msg) => {
         consoleMessages.push({
@@ -144,6 +160,7 @@ class SessionManager {
       downloads,
       refMap: {},
       tauri,
+      realFirefox,
     };
 
     this.sessions.set(name, session);
@@ -178,7 +195,9 @@ class SessionManager {
 
     this.sessions.delete(name);
     try {
-      if (session.type === 'tauri' && session.tauri) {
+      if (session.type === 'real-firefox' && session.realFirefox) {
+        await session.realFirefox.close();
+      } else if (session.type === 'tauri' && session.tauri) {
         await session.tauri.close();
       } else if (session.type === 'electron') {
         // Closing the ElectronApplication tears down its context+window; calling
@@ -204,6 +223,8 @@ class SessionManager {
         url: redactInventoryUrl(
           session.type === 'tauri'
             ? String(session.tauri?.hello.href ?? "")
+            : session.type === 'real-firefox'
+            ? String(session.realFirefox?.currentUrl() ?? "")
             : session.page.url(),
         ),
         createdAt: session.createdAt.toISOString(),

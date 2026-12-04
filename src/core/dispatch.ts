@@ -26,6 +26,7 @@ export const actionDispatch: Record<string, Action> = {
   // navigation
   browser_navigate: (a) => actions.browserNavigate(a as never),
   browser_navigate_back: (a) => actions.browserNavigateBack(a as never),
+  browser_text: (a) => actions.browserText(a as never),
   browser_snapshot: (a) => actions.browserSnapshot(a as never),
   browser_take_screenshot: (a) => actions.browserTakeScreenshot(a as never),
   // interaction
@@ -33,6 +34,7 @@ export const actionDispatch: Record<string, Action> = {
   browser_type: (a) => actions.browserType(a as never),
   browser_press_key: (a) => actions.browserPressKey(a as never),
   browser_hover: (a) => actions.browserHover(a as never),
+  browser_scroll: (a) => actions.browserScroll(a as never),
   browser_drag: (a) => actions.browserDrag(a as never),
   browser_select_option: (a) => actions.browserSelectOption(a as never),
   browser_file_upload: (a) => actions.browserFileUpload(a as never),

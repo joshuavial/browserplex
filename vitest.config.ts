@@ -4,5 +4,6 @@ export default defineConfig({
   test: {
     testTimeout: 90000,
     hookTimeout: 90000,
+    maxWorkers: 3,
   },
 });
