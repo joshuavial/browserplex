@@ -96,6 +96,12 @@ const OWNED_TAB_POPUP_GUARD_SCRIPT = `(() => {
     const lower = String(t).toLowerCase();
     if (lower === "_self" || lower === "_parent" || lower === "_top") return true;
     if (lower === "_blank") return false;
+    // Frame element name attributes stay readable for cross-origin frames (e.g. a payment iframe).
+    try {
+      for (const el of document.querySelectorAll("iframe[name], frame[name]")) {
+        if (el.getAttribute("name") === t) return true;
+      }
+    } catch {}
     try {
       for (let i = 0; i < window.frames.length; i++) {
         if (window.frames[i] && window.frames[i].name === t) return true;

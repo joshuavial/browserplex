@@ -150,6 +150,12 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
       <a id="blank-link" href="/second" target="_blank">Open Target Blank</a>
       <form id="report" target="_blank" action="/second" method="get"></form>
       <button id="report-btn" type="button" onclick="document.getElementById('report').submit()">Report</button>
+      <iframe name="pay" id="pay-frame" style="width:200px;height:40px;"></iframe>
+      <form id="pay-form" target="pay" action="/embed-frame" method="get"><button id="pay-submit">Pay</button></form>
+      <script>
+        // localhost vs 127.0.0.1 makes the named frame cross-origin to the feed page.
+        document.getElementById("pay-frame").src = "http://localhost:" + location.port + "/embed-frame";
+      </script>
       <div id="shadow-host"></div>
       <script>
         document.getElementById("shadow-host").attachShadow({ mode: "open" }).innerHTML =
@@ -355,6 +361,14 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     expect(afterFormSubmitTitle.data).toBe("Second Chrome Tab");
     expect((await queryChromeTargets(cdpWsUrl)).filter((t) => t.type === "page")).toHaveLength(2);
     await actions.browserNavigate({ session: "live-chrome", url: feedUrl });
+
+    // A form targeting a named cross-origin iframe keeps its target (no rewrite to _self).
+    await actions.browserClick({ session: "live-chrome", selector: "#pay-submit" });
+    const payTarget = await actions.browserEvaluate({
+      session: "live-chrome",
+      script: "[document.getElementById('pay-form').target, document.title]",
+    });
+    expect(payTarget.data).toEqual(["pay", "Local Chrome CDP Feed"]);
 
     // A native submit button inside a shadow root: its submit event never reaches window.
     await actions.browserClick({ session: "live-chrome", selector: "#shadow-submit" });
