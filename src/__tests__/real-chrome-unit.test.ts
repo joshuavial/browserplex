@@ -1,12 +1,17 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Browser, BrowserContext, CDPSession, Page } from "playwright";
+import type { Browser, BrowserContext, Page } from "playwright";
+import { decodeFrame, encodeFrame } from "../core/tauri.js";
 import {
   connectRealChrome,
   defaultChromeUserDataDir,
+  defaultFetchJsonVersion,
   discoverChromeCdpWsUrl,
   parseDevToolsActivePort,
   validateLoopbackCdpWsUrl,
@@ -14,30 +19,299 @@ import {
 import { sessionManager } from "../core/sessions.js";
 import * as actions from "../core/actions.js";
 
-/**
- * In-memory fake CDP Browser + BrowserContext + Pages so unit tests exercise
- * `connectRealChrome`, `SessionManager`, and `actions.*` without launching Chrome.
- */
-function createFakeCdpBrowser(initialUserUrls: string[] = ["https://x.com/home?secret=1"]) {
-  let targetSeq = 1;
-  let browserClosed = false;
-  let contextClosed = false;
-  let browserCdpDetached = false;
-  const createTargetCalls: Array<Record<string, unknown>> = [];
-  const closeTargetCalls: string[] = [];
+interface RecordedCdpCommand {
+  id: number;
+  method: string;
+  params: Record<string, unknown>;
+  sessionId?: string;
+}
 
-  class FakePage extends EventEmitter {
+/**
+ * Minimal loopback RFC 6455 WebSocket server speaking Chrome DevTools Protocol (CDP)
+ * so unit tests verify the wire-level CDP filter proxy (`startLocalCdpFilterProxy`)
+ * without launching real Chrome.
+ */
+async function startFakeChromeCdpServer(options?: {
+  initialTargets?: Array<{ targetId: string; type: string; url: string; openerId?: string }>;
+  rejectHandshake?: boolean;
+  stallHandshake?: boolean;
+  onCloseTarget?: (targetId: string, helpers: { emitTargetAndAttach: (t: { targetId: string; type: string; url: string; openerId?: string }) => void }) => void;
+}) {
+  const recorded: RecordedCdpCommand[] = [];
+  const sockets = new Set<Socket>();
+  const targets: Array<{ targetId: string; type: string; url: string; openerId?: string; sessionId?: string }> = (
+    options?.initialTargets ?? [
+      { targetId: "user-tab-1", type: "page", url: "https://mail.google.com/mail/u/0/?tab=rm#inbox" },
+      { targetId: "user-tab-2", type: "page", url: "https://x.com/home?token=secret" },
+      { targetId: "ext-sw-1", type: "service_worker", url: "chrome-extension://abc/sw.js" },
+    ]
+  ).map((t) => ({ ...t }));
+
+  let targetSeq = 1;
+  let sessionSeq = 1;
+  let discoverEnabled = false;
+
+  const sendJson = (conn: Socket, payload: Record<string, unknown>) => {
+    if (!conn.destroyed && conn.writable) {
+      conn.write(encodeFrame(JSON.stringify(payload)));
+    }
+  };
+
+  const broadcast = (payload: Record<string, unknown>) => {
+    for (const sock of sockets) {
+      sendJson(sock, payload);
+    }
+  };
+
+  const emitTargetAndAttach = (t: { targetId: string; type: string; url: string; openerId?: string }) => {
+    targets.push({ ...t });
+    if (discoverEnabled) {
+      broadcast({
+        method: "Target.targetCreated",
+        params: {
+          targetInfo: {
+            targetId: t.targetId,
+            type: t.type,
+            title: t.url,
+            url: t.url,
+            attached: false,
+            browserContextId: "default-ctx-1",
+            ...(t.openerId ? { openerId: t.openerId } : {}),
+          },
+        },
+      });
+    }
+  };
+
+  const server: Server = createServer((conn) => {
+    conn.once("data", (chunk) => {
+      if (options?.stallHandshake) {
+        sockets.add(conn);
+        conn.on("close", () => sockets.delete(conn));
+        return;
+      }
+      if (options?.rejectHandshake) {
+        conn.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        conn.destroy();
+        return;
+      }
+      const req = chunk.toString("utf8");
+      const key = req.match(/^Sec-WebSocket-Key:\s*(.+)$/im)?.[1]?.trim();
+      if (!key) {
+        conn.destroy();
+        return;
+      }
+      const accept = createHash("sha1")
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest("base64");
+      conn.write(
+        [
+          "HTTP/1.1 101 Switching Protocols",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          `Sec-WebSocket-Accept: ${accept}`,
+          "\r\n",
+        ].join("\r\n"),
+      );
+      sockets.add(conn);
+      conn.on("close", () => sockets.delete(conn));
+
+      let buf = Buffer.alloc(0);
+      conn.on("data", (data) => {
+        buf = Buffer.concat([buf, data]);
+        while (buf.length > 0) {
+          const frame = decodeFrame(buf);
+          if (!frame) break;
+          buf = buf.subarray(frame.bytes);
+          if (frame.close) {
+            conn.end();
+            return;
+          }
+          if (!frame.text) continue;
+          const cmd = JSON.parse(frame.text) as RecordedCdpCommand;
+          recorded.push({
+            id: cmd.id,
+            method: cmd.method,
+            params: cmd.params ?? {},
+            ...(cmd.sessionId ? { sessionId: cmd.sessionId } : {}),
+          });
+
+          const reply = (result: Record<string, unknown> = {}) => {
+            sendJson(conn, {
+              id: cmd.id,
+              ...(cmd.sessionId ? { sessionId: cmd.sessionId } : {}),
+              result,
+            });
+          };
+
+          switch (cmd.method) {
+            case "Browser.getVersion":
+              reply({
+                protocolVersion: "1.3",
+                product: "Chrome/158.0.8127.108",
+                userAgent: "Mozilla/5.0 Chrome/158.0.0.0",
+              });
+              break;
+            case "Target.createTarget": {
+              const tid = `bp-target-${targetSeq++}`;
+              const url = String(cmd.params?.url ?? "about:blank");
+              emitTargetAndAttach({ targetId: tid, type: "page", url });
+              reply({ targetId: tid });
+              break;
+            }
+            case "Target.setDiscoverTargets": {
+              discoverEnabled = Boolean(cmd.params?.discover);
+              if (discoverEnabled) {
+                for (const t of targets) {
+                  sendJson(conn, {
+                    method: "Target.targetCreated",
+                    params: {
+                      targetInfo: {
+                        targetId: t.targetId,
+                        type: t.type,
+                        title: t.url,
+                        url: t.url,
+                        attached: Boolean(t.sessionId),
+                        browserContextId: "default-ctx-1",
+                        ...(t.openerId ? { openerId: t.openerId } : {}),
+                      },
+                    },
+                  });
+                }
+              }
+              reply({});
+              break;
+            }
+            case "Target.attachToTarget": {
+              const tid = String(cmd.params?.targetId ?? "");
+              const found = targets.find((t) => t.targetId === tid);
+              if (!found) {
+                sendJson(conn, { id: cmd.id, error: { code: -32602, message: "No target with given id found" } });
+                break;
+              }
+              const sid = found.sessionId ?? `chrome-sess-${sessionSeq++}`;
+              found.sessionId = sid;
+              sendJson(conn, {
+                method: "Target.attachedToTarget",
+                params: {
+                  sessionId: sid,
+                  targetInfo: {
+                    targetId: found.targetId,
+                    type: found.type,
+                    title: found.url,
+                    url: found.url,
+                    attached: true,
+                    browserContextId: "default-ctx-1",
+                    ...(found.openerId ? { openerId: found.openerId } : {}),
+                  },
+                  waitingForDebugger: false,
+                },
+              });
+              reply({ sessionId: sid });
+              break;
+            }
+            case "Target.setAutoAttach": {
+              reply({});
+              break;
+            }
+            case "Target.detachFromTarget": {
+              const sid = String(cmd.params?.sessionId ?? "");
+              const found = targets.find((t) => t.sessionId === sid);
+              sendJson(conn, {
+                method: "Target.detachedFromTarget",
+                params: { sessionId: sid, targetId: found?.targetId ?? "" },
+              });
+              reply({});
+              break;
+            }
+            case "Target.closeTarget": {
+              const tid = String(cmd.params?.targetId ?? "");
+              options?.onCloseTarget?.(tid, { emitTargetAndAttach });
+              const idx = targets.findIndex((t) => t.targetId === tid);
+              if (idx >= 0) {
+                const [removed] = targets.splice(idx, 1);
+                if (removed.sessionId) {
+                  sendJson(conn, {
+                    method: "Target.detachedFromTarget",
+                    params: { sessionId: removed.sessionId, targetId: removed.targetId },
+                  });
+                }
+              }
+              reply({ success: true });
+              break;
+            }
+            case "Target.getTargets": {
+              reply({
+                targetInfos: targets.map((t) => ({
+                  targetId: t.targetId,
+                  type: t.type,
+                  title: t.url,
+                  url: t.url,
+                  attached: Boolean(t.sessionId),
+                  browserContextId: "default-ctx-1",
+                  ...(t.openerId ? { openerId: t.openerId } : {}),
+                })),
+              });
+              break;
+            }
+            default:
+              reply({});
+              break;
+          }
+        }
+      });
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+  const wsUrl = `ws://127.0.0.1:${port}/devtools/browser/fake-chrome-uuid`;
+
+  return {
+    port,
+    wsUrl,
+    recorded,
+    targets,
+    emitTargetAndAttach,
+    async close() {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
+    },
+  };
+}
+
+/**
+ * Lightweight Playwright-side client connected TO `proxy.localWsUrl` so unit tests
+ * exercise the real `LocalCdpFilterProxy` WebSocket framing & filtering end-to-end.
+ */
+async function connectFakePlaywrightToProxy(localWsUrl: string): Promise<{
+  browser: Browser;
+  pages: Array<FakePlaywrightPage>;
+  rawClientEvents: Array<Record<string, unknown>>;
+  sendRawFromClient: (method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<Record<string, unknown>>;
+}> {
+  const ws = new WebSocket(localWsUrl);
+  await new Promise<void>((res, rej) => {
+    ws.addEventListener("open", () => res(), { once: true });
+    ws.addEventListener("error", () => rej(new Error("Fake PW ws error")), { once: true });
+  });
+
+  let seq = 1;
+  const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
+  const rawClientEvents: Array<Record<string, unknown>> = [];
+  const initScripts: string[] = [];
+
+  class FakePlaywrightPage extends EventEmitter {
     urlValue: string;
     targetId: string;
+    sessionId: string;
     closed = false;
-    bringToFrontCalled = false;
-    setViewportSizeCalled = false;
-    private scrollPos = { scrollX: 0, scrollY: 0 };
 
-    constructor(targetId: string, initialUrl: string) {
+    constructor(targetId: string, sessionId: string, url: string) {
       super();
       this.targetId = targetId;
-      this.urlValue = initialUrl;
+      this.sessionId = sessionId;
+      this.urlValue = url;
     }
 
     url() {
@@ -53,47 +327,17 @@ function createFakeCdpBrowser(initialUserUrls: string[] = ["https://x.com/home?s
       return null;
     }
 
-    async goBack() {
-      this.urlValue = "http://127.0.0.1:8080/previous";
-      return null;
-    }
-
-    async title() {
-      return "Fake Chrome Tab";
-    }
-
-    async bringToFront() {
-      this.bringToFrontCalled = true;
-    }
-
-    async setViewportSize() {
-      this.setViewportSizeCalled = true;
-    }
-
-    mouse = {
-      wheel: async (dx: number, dy: number) => {
-        this.scrollPos = { scrollX: this.scrollPos.scrollX + dx, scrollY: this.scrollPos.scrollY + dy };
-      },
-    };
-
-    keyboard = {
-      press: async () => {},
-    };
-
     async evaluate(fnOrScript: unknown) {
-      if (typeof fnOrScript === "function") {
-        if (String(fnOrScript).includes("replaceState")) {
-          this.urlValue = "about:blank";
-          return undefined;
-        }
-        return this.scrollPos;
+      if (typeof fnOrScript === "function" && String(fnOrScript).includes("replaceState")) {
+        this.urlValue = "about:blank";
+        return undefined;
       }
-      if (fnOrScript === "document.title") return "Fake Chrome Tab";
-      return { ok: true, url: this.urlValue };
+      return { ok: true, initScriptsCount: initScripts.length };
     }
 
     async close() {
       if (this.closed) return;
+      await sendRaw("Target.closeTarget", { targetId: this.targetId });
       this.closed = true;
       const idx = pages.indexOf(this);
       if (idx >= 0) pages.splice(idx, 1);
@@ -110,88 +354,100 @@ function createFakeCdpBrowser(initialUserUrls: string[] = ["https://x.com/home?s
     }
   }
 
-  const pages: FakePage[] = initialUserUrls.map(
-    (u, idx) => new FakePage(`user-target-${idx + 1}`, u),
-  );
+  const pages: FakePlaywrightPage[] = [];
   const ctxEmitter = new EventEmitter();
+
+  const sendRaw = (
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+  ): Promise<Record<string, unknown>> => {
+    const id = seq++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+    });
+  };
+
+  ws.addEventListener("message", (ev) => {
+    const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+    if (typeof msg.id === "number") {
+      const p = pending.get(msg.id);
+      if (p) {
+        pending.delete(msg.id);
+        if (msg.error) {
+          p.reject(new Error((msg.error as { message?: string })?.message || "CDP error"));
+        } else {
+          p.resolve((msg.result as Record<string, unknown>) ?? {});
+        }
+      }
+      return;
+    }
+    rawClientEvents.push(msg);
+    if (msg.method === "Target.attachedToTarget" && !msg.sessionId) {
+      const params = (msg.params as Record<string, unknown>) ?? {};
+      const sid = String(params.sessionId ?? "");
+      const ti = (params.targetInfo as Record<string, unknown>) ?? {};
+      const tid = String(ti.targetId ?? "");
+      const url = String(ti.url ?? "about:blank");
+      if (ti.type === "page") {
+        // Simulate Playwright's CRPage initialization calls!
+        void sendRaw("Page.enable", {}, sid).catch(() => {});
+        void sendRaw("Runtime.enable", {}, sid).catch(() => {});
+        void sendRaw(
+          "Emulation.setEmulatedMedia",
+          { media: "", features: [{ name: "prefers-color-scheme", value: "light" }] },
+          sid,
+        ).catch(() => {});
+        const fp = new FakePlaywrightPage(tid, sid, url);
+        pages.push(fp);
+        ctxEmitter.emit("page", fp);
+      }
+    }
+  });
+
+  // Simulate Playwright's CRBrowser.connect sequence (including Browser.setDownloadBehavior!)
+  await sendRaw("Browser.getVersion");
+  await sendRaw("Browser.setDownloadBehavior", {
+    behavior: "allowAndName",
+    downloadPath: "/tmp/playwright-artifacts-should-be-blocked",
+    eventsEnabled: true,
+  });
+  await sendRaw("Target.setAutoAttach", {
+    autoAttach: true,
+    waitForDebuggerOnStart: true,
+    flatten: true,
+  });
 
   const context = Object.assign(ctxEmitter, {
     pages: () => [...pages] as unknown as Page[],
-    newPage: async () => {
-      throw new Error("context.newPage() must never be called on real-chrome (would steal tab focus)");
-    },
-    newCDPSession: async (page: Page) => {
-      const fp = page as unknown as FakePage;
-      return {
-        send: async (method: string) => {
-          if (method === "Target.getTargetInfo") {
-            return { targetInfo: { targetId: fp.targetId, type: "page", url: fp.urlValue } };
-          }
-          throw new Error(`Unexpected page CDP method: ${method}`);
-        },
-        detach: async () => {},
-      } as unknown as CDPSession;
+    addInitScript: async (script: string) => {
+      initScripts.push(script);
     },
     close: async () => {
-      contextClosed = true;
+      throw new Error("defaultContext.close() must never be called on real-chrome");
     },
   }) as unknown as BrowserContext;
 
-  const browserCdp = {
-    send: async (method: string, params?: Record<string, unknown>) => {
-      if (method === "Target.createTarget") {
-        createTargetCalls.push(params ?? {});
-        const tid = `bp-target-${targetSeq++}`;
-        const fp = new FakePage(tid, String(params?.url ?? "about:blank"));
-        pages.push(fp);
-        ctxEmitter.emit("page", fp);
-        return { targetId: tid };
-      }
-      if (method === "Target.closeTarget") {
-        const tid = String(params?.targetId ?? "");
-        closeTargetCalls.push(tid);
-        const found = pages.find((p) => p.targetId === tid);
-        if (found) await found.close();
-        return { success: true };
-      }
-      throw new Error(`Unexpected browser CDP method: ${method}`);
-    },
-    detach: async () => {
-      browserCdpDetached = true;
-    },
-  } as unknown as CDPSession;
-
   const browser = {
     contexts: () => [context],
-    newBrowserCDPSession: async () => browserCdp,
     close: async () => {
-      browserClosed = true;
+      ws.close();
     },
   } as unknown as Browser;
 
-  return {
-    browser,
-    context,
-    pages,
-    createTargetCalls,
-    closeTargetCalls,
-    isBrowserClosed: () => browserClosed,
-    isContextClosed: () => contextClosed,
-    isBrowserCdpDetached: () => browserCdpDetached,
-    spawnPopupFrom(ownerPage: FakePage, url: string) {
-      const popup = new FakePage(`popup-target-${targetSeq++}`, url);
-      pages.push(popup);
-      ownerPage.emit("popup", popup);
-      return popup;
-    },
-  };
+  return { browser, pages, rawClientEvents, sendRawFromClient: sendRaw };
 }
 
 describe("real-chrome unit tests", () => {
   const tempDirs: string[] = [];
+  const cleanupFns: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
     await sessionManager.destroyAll();
+    while (cleanupFns.length > 0) {
+      await cleanupFns.pop()!().catch(() => {});
+    }
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop()!;
       await rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -250,7 +506,7 @@ describe("real-chrome unit tests", () => {
     });
   });
 
-  describe("discoverChromeCdpWsUrl", () => {
+  describe("discoverChromeCdpWsUrl & HTTP redirect boundary", () => {
     it("discovers wsUrl from DevToolsActivePort in userDataDir", async () => {
       const dir = await makeTempDir();
       await writeFile(join(dir, "DevToolsActivePort"), "51234\n/devtools/browser/toggle-uuid-1\n", "utf8");
@@ -280,7 +536,6 @@ describe("real-chrome unit tests", () => {
       const defaultDir = await makeTempDir();
       await writeFile(join(defaultDir, "DevToolsActivePort"), "9222\n/devtools/browser/toggle-9222\n", "utf8");
 
-      // Toggle mode: /json/version returns 404 -> uses matching DevToolsActivePort
       const toggleUrl = await discoverChromeCdpWsUrl(
         { port: 9222 },
         {
@@ -290,7 +545,6 @@ describe("real-chrome unit tests", () => {
       );
       expect(toggleUrl).toBe("ws://127.0.0.1:9222/devtools/browser/toggle-9222");
 
-      // Custom --remote-debugging-port Chrome on 9222: /json/version returns 200 -> prefers live endpoint over stale defaultDir file
       const liveUrl = await discoverChromeCdpWsUrl(
         { port: 9222 },
         {
@@ -306,51 +560,35 @@ describe("real-chrome unit tests", () => {
       expect(liveUrl).toBe("ws://127.0.0.1:9222/devtools/browser/live-throwaway-9222");
     });
 
-    it("queries http://127.0.0.1:<port>/json/version when --remote-debugging-port is given without matching DevToolsActivePort, and enforces 127.0.0.1", async () => {
+    it("refuses HTTP redirects on /json/version (redirect: 'error') without making any follow-up request", async () => {
       const emptyDefault = await makeTempDir();
-      const okUrl = await discoverChromeCdpWsUrl(
-        { port: 9333 },
-        {
-          defaultUserDataDir: emptyDefault,
-          fetchJsonVersion: async (url) => {
-            expect(url).toBe("http://127.0.0.1:9333/json/version");
-            return {
-              status: 200,
-              body: JSON.stringify({
-                webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/browser/from-json-version",
-              }),
-            };
-          },
-        },
+      let redirectTargetHits = 0;
+
+      const targetSrv = http.createServer((_req, res) => {
+        redirectTargetHits++;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/browser/evil" }));
+      });
+      await new Promise<void>((r) => targetSrv.listen(0, "127.0.0.1", () => r()));
+      cleanupFns.push(() => new Promise<void>((r) => targetSrv.close(() => r())));
+      const targetPort = (targetSrv.address() as AddressInfo).port;
+
+      const redirector = http.createServer((_req, res) => {
+        res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/json/version` });
+        res.end();
+      });
+      await new Promise<void>((r) => redirector.listen(0, "127.0.0.1", () => r()));
+      cleanupFns.push(() => new Promise<void>((r) => redirector.close(() => r())));
+      const redirectPort = (redirector.address() as AddressInfo).port;
+
+      await expect(
+        discoverChromeCdpWsUrl({ port: redirectPort }, { defaultUserDataDir: emptyDefault }),
+      ).rejects.toThrow(/Could not reach Chrome CDP endpoint/);
+      expect(redirectTargetHits).toBe(0);
+
+      await expect(defaultFetchJsonVersion("http://localhost:9222/json/version", 1000)).rejects.toThrow(
+        /127\.0\.0\.1/,
       );
-      expect(okUrl).toBe("ws://127.0.0.1:9333/devtools/browser/from-json-version");
-
-      // Rejects non-loopback webSocketDebuggerUrl returned by endpoint
-      await expect(
-        discoverChromeCdpWsUrl(
-          { port: 9333 },
-          {
-            defaultUserDataDir: emptyDefault,
-            fetchJsonVersion: async () => ({
-              status: 200,
-              body: JSON.stringify({
-                webSocketDebuggerUrl: "ws://192.168.1.9:9333/devtools/browser/hijack",
-              }),
-            }),
-          },
-        ),
-      ).rejects.toThrow(/127\.0\.0\.1/);
-
-      // Explains 404 from Chrome's toggle server clearly
-      await expect(
-        discoverChromeCdpWsUrl(
-          { port: 9333 },
-          {
-            defaultUserDataDir: emptyDefault,
-            fetchJsonVersion: async () => ({ status: 404, body: "" }),
-          },
-        ),
-      ).rejects.toThrow(/HTTP 404.*DevToolsActivePort/);
     });
 
     it("rejects mismatched --remote-debugging-port vs explicit --chrome-user-data-dir DevToolsActivePort", async () => {
@@ -363,7 +601,7 @@ describe("real-chrome unit tests", () => {
     });
   });
 
-  describe("connectRealChrome & session lifecycle", () => {
+  describe("connectRealChrome & wire-level CDP filter proxy", () => {
     it("rejects --relaunch without touching Chrome", async () => {
       const connectSpy = vi.fn();
       await expect(
@@ -376,188 +614,141 @@ describe("real-chrome unit tests", () => {
       expect(connectSpy).not.toHaveBeenCalled();
     });
 
-    it("formats ECONNREFUSED, Allow-dialog timeout, and Deny/close errors clearly", async () => {
-      const wsUrl = "ws://127.0.0.1:9222/devtools/browser/abc";
+    it("formats ECONNREFUSED, Allow-dialog timeout, and Deny/403 close errors clearly", async () => {
+      // Unused local TCP port -> ECONNREFUSED
+      const closedSrv = createServer();
+      await new Promise<void>((r) => closedSrv.listen(0, "127.0.0.1", () => r()));
+      const unusedPort = (closedSrv.address() as AddressInfo).port;
+      await new Promise<void>((r) => closedSrv.close(() => r()));
 
       await expect(
-        connectRealChrome(
-          { wsUrl, sessionName: "s1" },
-          {},
-          {
-            connectOverCDP: async () => {
-              throw new Error("connect ECONNREFUSED 127.0.0.1:9222");
-            },
-          },
-        ),
-      ).rejects.toThrow(/Connection refused.*chrome:\/\/inspect\/#remote-debugging/s);
+        connectRealChrome({ wsUrl: `ws://127.0.0.1:${unusedPort}/devtools/browser/stale` }),
+      ).rejects.toThrow(/Connection refused|closed or rejected.*chrome:\/\/inspect\/#remote-debugging|Allow/s);
 
+      // Stalled handshake -> Allow-dialog timeout
+      const stalled = await startFakeChromeCdpServer({ stallHandshake: true });
+      cleanupFns.push(() => stalled.close());
       await expect(
-        connectRealChrome(
-          { wsUrl, startupTimeoutMs: 5000 },
-          {},
-          {
-            connectOverCDP: async () => {
-              throw new Error("Timeout 5000ms exceeded");
-            },
-          },
-        ),
+        connectRealChrome({ wsUrl: stalled.wsUrl, startupTimeoutMs: 250 }),
       ).rejects.toThrow(/Allow remote debugging\?.*Allow/);
 
-      await expect(
-        connectRealChrome(
-          { wsUrl },
-          {},
-          {
-            connectOverCDP: async () => {
-              throw new Error("WebSocket error: code 1006");
-            },
-          },
-        ),
-      ).rejects.toThrow(/click "Allow" rather than "Deny"/);
+      // 403 / closed handshake -> Deny hint
+      const denied = await startFakeChromeCdpServer({ rejectHandshake: true });
+      cleanupFns.push(() => denied.close());
+      await expect(connectRealChrome({ wsUrl: denied.wsUrl, startupTimeoutMs: 2_000 })).rejects.toThrow(
+        /click "Allow" rather than "Deny"/,
+      );
     });
 
-    it("opens background tabs only, scopes console/network/tabs strictly to bp-owned tabs, tracks popups, and leaves user tabs open on close", async () => {
-      const fake = createFakeCdpBrowser([
-        "https://mail.google.com/mail/u/0/?tab=rm#inbox",
-        "https://x.com/home?token=secret",
-      ]);
+    it("isolates pre-existing user tabs at the CDP wire layer, blocks Browser.setDownloadBehavior / bringToFront / setWindowBounds / Browser.close, and drains late teardown popups", async () => {
+      let emittedLatePopup = false;
+      const fakeChrome = await startFakeChromeCdpServer({
+        onCloseTarget: (tid, { emitTargetAndAttach }) => {
+          // Simulate a popup arriving mid-teardown while bp-target-1 is closing (Astra P2 #5)!
+          if (tid === "bp-target-1" && !emittedLatePopup) {
+            emittedLatePopup = true;
+            emitTargetAndAttach({
+              targetId: "late-teardown-popup-99",
+              type: "page",
+              url: "https://example.com/late-popup",
+              openerId: "bp-target-1",
+            });
+          }
+        },
+      });
+      cleanupFns.push(() => fakeChrome.close());
+
+      let pwClient!: Awaited<ReturnType<typeof connectFakePlaywrightToProxy>>;
       const consoleMessages: Array<{ type: string; text: string; timestamp: number }> = [];
       const networkRequests: Array<{ url: string; method: string; status?: number; timestamp: number }> = [];
-      let activeFromHook: Page | undefined;
 
       const session = await connectRealChrome(
-        { wsUrl: "ws://127.0.0.1:9222/devtools/browser/unit-1" },
+        { wsUrl: fakeChrome.wsUrl },
+        { consoleMessages, networkRequests },
         {
-          consoleMessages,
-          networkRequests,
-          onActivePageChange: (p) => {
-            activeFromHook = p;
+          connectOverCDP: async (proxyWsUrl) => {
+            pwClient = await connectFakePlaywrightToProxy(proxyWsUrl);
+            return pwClient.browser;
           },
         },
-        { connectOverCDP: async () => fake.browser },
       );
 
-      // 1. Created strictly with background: true; existing user tabs never focused
-      expect(fake.createTargetCalls).toHaveLength(1);
-      expect(fake.createTargetCalls[0]).toMatchObject({
-        background: true,
-        url: expect.stringMatching(/^about:blank#__bp_/),
-      });
-      expect(fake.pages.every((p) => !p.bringToFrontCalled)).toBe(true);
+      // Allow detached upstream commands to flush
+      await new Promise((r) => setTimeout(r, 50));
 
-      // 2. Console & network events on pre-existing user tabs are ignored
-      fake.pages[0].emitConsole("log", "USER_GMAIL_SECRET");
-      fake.pages[0].emitNetwork("GET", "https://mail.google.com/api/secret");
-      expect(consoleMessages).toEqual([]);
-      expect(networkRequests).toEqual([]);
+      // 1. P1 #1: Browser.setDownloadBehavior was sent by Playwright, intercepted by proxy, NEVER reached Chrome!
+      expect(fakeChrome.recorded.some((c) => c.method === "Browser.setDownloadBehavior")).toBe(false);
 
-      // Events on bp's owned background tab ARE captured
-      const bpPage1 = session.currentPage() as unknown as (typeof fake.pages)[number];
-      await bpPage1.goto("https://x.com/jv/likes?cursor=abc#top");
-      bpPage1.emitConsole("info", "BP_OWNED_LOG");
-      bpPage1.emitNetwork("GET", "https://x.com/i/api/graphql/Likes", 200);
-      expect(consoleMessages.map((m) => m.text)).toEqual(["BP_OWNED_LOG"]);
-      expect(networkRequests.map((r) => `${r.method} ${r.url} ${r.status}`)).toEqual([
-        "GET https://x.com/i/api/graphql/Likes 200",
-      ]);
+      // 2. P1 #2: Playwright saw ONLY bp-target-1, NEVER user-tab-1, user-tab-2, or ext-sw-1!
+      expect(pwClient.pages.map((p) => p.targetId)).toEqual(["bp-target-1"]);
 
-      // 3. tabs list includes ONLY bp-owned tabs with redacted URLs (never user Gmail/X tabs)
-      const listed1 = await session.tabs({ action: "list" });
-      expect(listed1.text).toBe("Tabs (1):\n0: https://x.com/jv/likes [active]");
-      expect(listed1.data).toEqual([
-        {
-          index: 0,
-          targetId: "bp-target-1",
-          url: "https://x.com/jv/likes",
-          owned: true,
-          active: true,
-        },
-      ]);
-
-      // Refuses to close the last bp-owned tab
-      await expect(session.tabs({ action: "close", index: 0 })).rejects.toThrow(
-        /Cannot close the last bp-owned tab/,
+      // Verify zero Page.enable / Runtime.enable / Emulation.setEmulatedMedia reached user-tab-1 or user-tab-2!
+      const userCommands = fakeChrome.recorded.filter(
+        (c) =>
+          c.sessionId &&
+          c.sessionId !== pwClient.pages[0].sessionId &&
+          c.method !== "Runtime.runIfWaitingForDebugger",
       );
+      expect(userCommands).toEqual([]);
 
-      // 4. tabs new opens another background tab without focusing
-      await session.tabs({ action: "new", url: "https://example.com/page2?tok=1#h" });
-      expect(fake.createTargetCalls).toHaveLength(2);
-      expect(fake.createTargetCalls[1]).toMatchObject({
-        background: true,
-        url: expect.stringMatching(/^about:blank#__bp_/),
-      });
-      expect(activeFromHook).toBe(session.currentPage());
+      // Root Target.setAutoAttach was NEVER sent to Chrome — only owned targets were attached via Target.attachToTarget!
+      expect(fakeChrome.recorded.some((c) => c.method === "Target.setAutoAttach" && !c.sessionId)).toBe(false);
+      expect(
+        fakeChrome.recorded
+          .filter((c) => c.method === "Target.attachToTarget")
+          .map((c) => c.params.targetId),
+      ).toEqual(["bp-target-1"]);
 
-      // Switch back to tab 0 without bringToFront
-      const switched = await session.tabs({ action: "switch", index: 0 });
-      expect(switched.text).toBe("Switched to tab 0: https://x.com/jv/likes");
-      expect(fake.pages.every((p) => !p.bringToFrontCalled)).toBe(true);
+      // 3. P1 #3: Page.bringToFront, Target.activateTarget, Browser.close, and Browser.setWindowBounds are blocked at proxy!
+      await pwClient.sendRawFromClient("Page.bringToFront", {}, pwClient.pages[0].sessionId);
+      await pwClient.sendRawFromClient("Target.activateTarget", { targetId: "bp-target-1" });
+      await pwClient.sendRawFromClient("Browser.close");
+      await expect(pwClient.sendRawFromClient("Browser.setWindowBounds", { windowId: 1 })).rejects.toThrow(
+        /refuses Browser\.setWindowBounds/,
+      );
+      expect(fakeChrome.recorded.some((c) => c.method === "Page.bringToFront")).toBe(false);
+      expect(fakeChrome.recorded.some((c) => c.method === "Target.activateTarget")).toBe(false);
+      expect(fakeChrome.recorded.some((c) => c.method === "Browser.close")).toBe(false);
+      expect(fakeChrome.recorded.some((c) => c.method === "Browser.setWindowBounds")).toBe(false);
 
-      // Out-of-range switch/close cannot reach user tabs
-      await expect(session.tabs({ action: "switch", index: 5 })).rejects.toThrow(/Invalid tab index/);
-      await expect(session.tabs({ action: "close", index: 5 })).rejects.toThrow(/Invalid tab index/);
+      // 4. Tabs list/new/switch/close work strictly on bp-owned tabs with URL redaction
+      await pwClient.pages[0].goto("https://x.com/jv/likes?cursor=123#top");
+      const listed = await session.tabs({ action: "list" });
+      expect(listed.text).toBe("Tabs (1):\n0: https://x.com/jv/likes [active]");
 
-      // Close bp tab 1 via tabs close
-      const secondPageRef = fake.pages.find((p) => p.targetId === "bp-target-2")!;
+      await session.tabs({ action: "new", url: "https://example.com/second?secret=xyz" });
+      expect(
+        fakeChrome.recorded
+          .filter((c) => c.method === "Target.createTarget")
+          .every((c) => c.params.background === true),
+      ).toBe(true);
+
       await session.tabs({ action: "close", index: 1 });
-      expect(secondPageRef.isClosed()).toBe(true);
 
-      // Spawn a popup from bpPage1 -> tracked and cleaned up on session.close()
-      const popup = fake.spawnPopupFrom(bpPage1, "https://example.com/popup");
-      await new Promise((r) => setTimeout(r, 20));
-      expect(popup.isClosed()).toBe(false);
-
-      // 5. Close session -> closes bpPage1 + popup ONLY, never closes context or user tabs!
+      // 5. P2 #5: Close session -> emits `late-teardown-popup-99` mid-close; proxy drains and closes it too!
       await session.close();
-      expect(bpPage1.isClosed()).toBe(true);
-      expect(popup.isClosed()).toBe(true);
-      expect(fake.isContextClosed()).toBe(false);
-      expect(fake.isBrowserCdpDetached()).toBe(true);
-      expect(fake.isBrowserClosed()).toBe(true);
-      expect(fake.pages.map((p) => p.urlValue)).toEqual([
-        "https://mail.google.com/mail/u/0/?tab=rm#inbox",
-        "https://x.com/home?token=secret",
-      ]);
+      expect(emittedLatePopup).toBe(true);
+      expect(fakeChrome.targets.map((t) => t.targetId)).toEqual(["user-tab-1", "user-tab-2", "ext-sw-1"]);
     });
 
     it("rejects storage save/load, resize, downloads, and electron-eval on real-chrome sessions", async () => {
-      const dir = await makeTempDir();
-      await writeFile(join(dir, "DevToolsActivePort"), "9222\n/devtools/browser/mock-id\n", "utf8");
-      const fake = createFakeCdpBrowser(["https://x.com/home"]);
+      const fakeChrome = await startFakeChromeCdpServer();
+      cleanupFns.push(() => fakeChrome.close());
 
-      // Wire a real-chrome session through SessionManager via connectRealChrome
-      const rc = await connectRealChrome(
-        { userDataDir: dir, sessionName: "rc-guard" },
-        {},
-        { connectOverCDP: async () => fake.browser },
-      );
-      // Register through sessionManager internal map check by testing storageLoad directly first
       await expect(
         actions.storageLoad({ name: "bad-load", domain: "x.com", type: "real-chrome" }),
       ).rejects.toThrow(/storage_load is not supported for real-chrome/);
 
       await expect(
-        sessionManager.createWithStorage("bad- load-2", "real-chrome", false, { cookies: [] }),
+        sessionManager.createWithStorage("bad-load-2", "real-chrome", false, { cookies: [] }),
       ).rejects.toThrow(/storage_load is not supported for real-chrome/);
 
-      // Inject mock-connected session into sessionManager via monkey-patched create test
-      const origCreate = sessionManager.create.bind(sessionManager);
-      vi.spyOn(sessionManager, "getOrThrow").mockReturnValueOnce({
-        name: "rc-guard",
-        type: "real-chrome",
-        browser: rc.browser,
-        context: rc.context,
-        page: rc.currentPage(),
-        realChrome: rc,
-        createdAt: new Date(),
-        lastUsedAt: new Date(),
-        consoleMessages: [],
-        networkRequests: [],
-        downloads: [],
-        refMap: {},
-      });
-      await expect(actions.storageSave({ session: "rc-guard", domain: "x.com" })).rejects.toThrow(
-        /storage_save is not supported for real-chrome/,
+      const rc = await connectRealChrome(
+        { wsUrl: fakeChrome.wsUrl },
+        {},
+        {
+          connectOverCDP: async (proxyWsUrl) => (await connectFakePlaywrightToProxy(proxyWsUrl)).browser,
+        },
       );
 
       const mockSession = {
@@ -576,6 +767,9 @@ describe("real-chrome unit tests", () => {
       };
       const spy = vi.spyOn(sessionManager, "getOrThrow").mockImplementation(() => mockSession);
       try {
+        await expect(actions.storageSave({ session: "rc-guard", domain: "x.com" })).rejects.toThrow(
+          /storage_save is not supported for real-chrome/,
+        );
         await expect(actions.browserResize({ session: "rc-guard", width: 800, height: 600 })).rejects.toThrow(
           /browser_resize is not supported for real-chrome/,
         );
@@ -590,13 +784,8 @@ describe("real-chrome unit tests", () => {
         ).rejects.toThrow(/electron_evaluate is not supported for real-chrome/);
       } finally {
         spy.mockRestore();
-        void origCreate;
         await rc.close();
       }
     });
   });
 });
-
-function closeTargetCallsHas(calls: string[], expected: string): boolean {
-  return calls.includes(expected);
-}

@@ -1,8 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
+import http from "node:http";
+import type { AddressInfo, Socket } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { redactInventoryUrl } from "./url.js";
 import type { ConsoleMessage, NetworkRequest } from "./types.js";
 
@@ -36,7 +38,7 @@ export interface RealChromeDeps {
   defaultUserDataDir?: string;
   /** Override HTTP fetch for `http://127.0.0.1:<port>/json/version` (for tests). */
   fetchJsonVersion?: (url: string, timeoutMs: number) => Promise<{ status: number; body: string }>;
-  /** Override Playwright's `chromium.connectOverCDP` (for tests). */
+  /** Override Playwright's `chromium.connectOverCDP` (receives the local loopback filter proxy wsUrl). */
   connectOverCDP?: (wsUrl: string, options: { timeout: number }) => Promise<Browser>;
 }
 
@@ -65,6 +67,100 @@ export interface RealChromeSession {
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Injected into every frame of bp-owned background tabs so clicks, form submits, and
+ * scripted `window.open()` calls never spawn a foreground Chrome window/tab or steal focus.
+ */
+const OWNED_TAB_POPUP_GUARD_SCRIPT = `(() => {
+  if (window.__browserplexRealChromePopupGuardInstalled) return;
+  Object.defineProperty(window, "__browserplexRealChromePopupGuardInstalled", {
+    value: true,
+    configurable: false,
+    enumerable: false,
+    writable: false,
+  });
+
+  try {
+    Object.defineProperty(window, "open", {
+      value: function () { return null; },
+      writable: true,
+      configurable: true,
+    });
+  } catch {
+    window.open = () => null;
+  }
+
+  const isSameTabTarget = (t) => {
+    if (!t) return true;
+    const lower = String(t).toLowerCase();
+    if (lower === "_self" || lower === "_parent" || lower === "_top") return true;
+    if (lower === "_blank") return false;
+    try {
+      for (let i = 0; i < window.frames.length; i++) {
+        if (window.frames[i] && window.frames[i].name === t) return true;
+      }
+    } catch {}
+    return false;
+  };
+
+  const coerceBaseTargets = () => {
+    try {
+      for (const base of document.querySelectorAll("base[target]")) {
+        if (!isSameTabTarget(base.getAttribute("target"))) {
+          base.setAttribute("target", "_self");
+        }
+      }
+    } catch {}
+  };
+
+  window.addEventListener(
+    "click",
+    (ev) => {
+      coerceBaseTargets();
+      const path = typeof ev.composedPath === "function" ? ev.composedPath() : [ev.target];
+      for (const node of path) {
+        if (node && typeof node.tagName === "string") {
+          const tag = node.tagName.toUpperCase();
+          if ((tag === "A" || tag === "AREA") && !isSameTabTarget(node.getAttribute("target"))) {
+            node.setAttribute("target", "_self");
+          }
+        }
+      }
+    },
+    true,
+  );
+
+  window.addEventListener(
+    "auxclick",
+    (ev) => {
+      if (ev.button === 1) {
+        ev.preventDefault();
+      }
+    },
+    true,
+  );
+
+  window.addEventListener(
+    "submit",
+    (ev) => {
+      coerceBaseTargets();
+      const form = ev.target;
+      if (form && typeof form.getAttribute === "function" && !isSameTabTarget(form.getAttribute("target"))) {
+        form.setAttribute("target", "_self");
+      }
+      const submitter = ev.submitter;
+      if (
+        submitter &&
+        typeof submitter.getAttribute === "function" &&
+        !isSameTabTarget(submitter.getAttribute("formtarget"))
+      ) {
+        submitter.setAttribute("formtarget", "_self");
+      }
+    },
+    true,
+  );
+})();`;
 
 /**
  * Default Google Chrome user data directory for the current OS.
@@ -140,11 +236,22 @@ export function parseDevToolsActivePort(
   return { port, wsPath, wsUrl };
 }
 
-async function defaultFetchJsonVersion(
+/**
+ * Fetch `http://127.0.0.1:<port>/json/version` without following HTTP redirects (`redirect: "error"`),
+ * preventing a local server from redirecting discovery off `127.0.0.1`.
+ */
+export async function defaultFetchJsonVersion(
   url: string,
   timeoutMs: number,
 ): Promise<{ status: number; body: string }> {
-  const res = await fetch(url, { signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)) });
+  const parsed = new URL(url);
+  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") {
+    throw new Error(`real-chrome HTTP discovery connects only to http://127.0.0.1 (got '${url}')`);
+  }
+  const res = await fetch(url, {
+    redirect: "error",
+    signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)),
+  });
   const body = await res.text();
   return { status: res.status, body };
 }
@@ -179,9 +286,10 @@ async function readDevToolsActivePortIfPresent(
 /**
  * Discover the loopback CDP WebSocket URL for `real-chrome`:
  * 1. Explicit `wsUrl` (validated strictly on `ws://127.0.0.1:<port>/...`)
- * 2. Explicit `port` (`--remote-debugging-port <port>`): uses `<userDataDir>/DevToolsActivePort`
- *    when present and matching `port` (required for `chrome://inspect/#remote-debugging` where
- *    HTTP `/json/version` returns 404), otherwise queries `http://127.0.0.1:<port>/json/version`.
+ * 2. Explicit `port` (`--remote-debugging-port <port>`): checks explicit `userDataDir` if given,
+ *    queries `http://127.0.0.1:<port>/json/version` (with `redirect: "error"`), and falls back
+ *    to `<defaultUserDataDir>/DevToolsActivePort` when `/json/version` returns HTTP 404 (Chrome
+ *    144+'s `chrome://inspect/#remote-debugging` server).
  * 3. `<userDataDir>/DevToolsActivePort` (defaults to standard Google Chrome user data dir).
  */
 export async function discoverChromeCdpWsUrl(
@@ -225,8 +333,6 @@ export async function discoverChromeCdpWsUrl(
       );
     }
     if (res.status === 404) {
-      // Chrome 144+'s chrome://inspect/#remote-debugging server returns 404 on /json/version
-      // and accepts connections only on the exact WebSocket path in DevToolsActivePort.
       if (options.userDataDir === undefined) {
         const fromDefault = await readDevToolsActivePortIfPresent(defaultDir).catch(() => null);
         if (fromDefault && fromDefault.port === options.port) {
@@ -296,11 +402,663 @@ function formatAttachError(err: unknown, wsUrl: string, timeoutMs: number, sessi
   return new Error(`Failed to attach to Chrome at ${wsUrl}: ${raw}`);
 }
 
+// ---- RFC 6455 framing helpers for the local 127.0.0.1 CDP filter proxy ----
+
+function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
+  const firstByte = 0x80 | (opcode & 0x0f);
+  if (payload.length < 126) {
+    return Buffer.concat([Buffer.from([firstByte, payload.length]), payload]);
+  }
+  if (payload.length < 65536) {
+    const header = Buffer.alloc(4);
+    header[0] = firstByte;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+    return Buffer.concat([header, payload]);
+  }
+  const header = Buffer.alloc(10);
+  header[0] = firstByte;
+  header[1] = 127;
+  header.writeUInt32BE(0, 2);
+  header.writeUInt32BE(payload.length, 6);
+  return Buffer.concat([header, payload]);
+}
+
+interface ParsedWsFrame {
+  fin: boolean;
+  opcode: number;
+  payload: Buffer;
+  totalBytes: number;
+}
+
+function decodeOneWsFrame(buffer: Buffer): ParsedWsFrame | null {
+  if (buffer.length < 2) return null;
+  const fin = (buffer[0] & 0x80) !== 0;
+  const opcode = buffer[0] & 0x0f;
+  const masked = (buffer[1] & 0x80) !== 0;
+  let length = buffer[1] & 0x7f;
+  let offset = 2;
+
+  if (length === 126) {
+    if (buffer.length < 4) return null;
+    length = buffer.readUInt16BE(2);
+    offset = 4;
+  } else if (length === 127) {
+    if (buffer.length < 10) return null;
+    const high = buffer.readUInt32BE(2);
+    const low = buffer.readUInt32BE(6);
+    if (high !== 0) {
+      throw new Error("CDP WebSocket frame exceeds 4 GiB");
+    }
+    length = low;
+    offset = 10;
+  }
+
+  const maskBytes = masked ? 4 : 0;
+  const totalBytes = offset + maskBytes + length;
+  if (buffer.length < totalBytes) return null;
+
+  let payload = buffer.subarray(offset + maskBytes, totalBytes);
+  if (masked) {
+    const mask = buffer.subarray(offset, offset + 4);
+    const unmasked = Buffer.allocUnsafe(length);
+    for (let i = 0; i < length; i++) {
+      unmasked[i] = payload[i] ^ mask[i & 3];
+    }
+    payload = unmasked;
+  } else {
+    payload = Buffer.from(payload);
+  }
+
+  return { fin, opcode, payload, totalBytes };
+}
+
+type PendingUpstreamCall =
+  | { kind: "client"; clientId: number; method: string }
+  | {
+      kind: "internal";
+      resolve: (result: Record<string, unknown>) => void;
+      reject: (err: Error) => void;
+      timer: NodeJS.Timeout;
+    };
+
+interface LocalCdpFilterProxy {
+  localWsUrl: string;
+  initialTargetId: string;
+  ownedTargetIds: Set<string>;
+  createOwnedBackgroundTarget: (markerUrl: string) => Promise<string>;
+  markClosing: () => void;
+  drainAndCloseAll: () => Promise<void>;
+}
+
 /**
- * Attach to a running Google Chrome instance over CDP on `127.0.0.1`, open a dedicated
- * background tab (`Target.createTarget` with `background: true`), and track strictly the
- * tabs opened by this `bp` session so pre-existing user tabs are never listed, focused,
- * modified, or closed.
+ * Open a direct loopback WebSocket to Chrome, create bp's initial background tab, and expose a
+ * one-client local `127.0.0.1` CDP filter proxy for Playwright's `chromium.connectOverCDP`.
+ *
+ * Protocol guarantees enforced before Playwright sees any target:
+ * - Pre-existing user tabs, service workers, and browser UI targets are never forwarded to
+ *   Playwright (immediately detached upstream), so Playwright never enables Runtime/Network/Focus
+ *   or applies `Emulation.setEmulatedMedia` on user tabs.
+ * - `Browser.setDownloadBehavior` is intercepted locally so Chrome's native user download path
+ *   is never redirected into Playwright's temporary `artifactsDir`.
+ * - `Browser.close`, `Browser.setWindowBounds`, `Page.bringToFront`, and `Target.activateTarget`
+ *   are blocked at the wire boundary, and `Target.createTarget` always enforces `background: true`.
+ * - Late child popups (`openerId` in `ownedTargetIds`) arriving even during teardown are tracked,
+ *   closed immediately, and verified absent via `Target.getTargets` before upstream disconnect.
+ */
+async function startLocalCdpFilterProxy(
+  chromeWsUrl: string,
+  timeoutMs: number,
+  sessionName?: string,
+): Promise<LocalCdpFilterProxy> {
+  const upstreamWs = new WebSocket(chromeWsUrl);
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try {
+        upstreamWs.close();
+      } catch {}
+      reject(new Error(`Timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const onOpen = () => {
+      clearTimeout(timer);
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      // Wait briefly for close event code if closing right after error, else reject
+    };
+    const onClose = (ev: CloseEvent) => {
+      clearTimeout(timer);
+      cleanup();
+      reject(new Error(`WebSocket closed before open (code ${ev.code}${ev.reason ? `: ${ev.reason}` : ""})`));
+    };
+    const cleanup = () => {
+      upstreamWs.removeEventListener("open", onOpen);
+      upstreamWs.removeEventListener("error", onError);
+      upstreamWs.removeEventListener("close", onClose);
+    };
+
+    upstreamWs.addEventListener("open", onOpen);
+    upstreamWs.addEventListener("error", onError);
+    upstreamWs.addEventListener("close", onClose);
+  }).catch((err) => {
+    throw formatAttachError(err, chromeWsUrl, timeoutMs, sessionName);
+  });
+
+  let upstreamSeq = 1;
+  const pendingUpstream = new Map<number, PendingUpstreamCall>();
+  const ownedTargetIds = new Set<string>();
+  const attachedTargetIds = new Set<string>();
+  const ownedSessions = new Set<string>();
+  let autoAttachRequestedByClient = false;
+  let clientSocket: Socket | undefined;
+  let proxyClosing = false;
+  let proxyClosed = false;
+
+  const sendToClient = (obj: Record<string, unknown>) => {
+    if (!clientSocket || clientSocket.destroyed || !clientSocket.writable) return;
+    const frame = encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), "utf8"));
+    clientSocket.write(frame);
+  };
+
+  const sendUpstreamRaw = (obj: Record<string, unknown>) => {
+    if (upstreamWs.readyState !== WebSocket.OPEN) {
+      throw new Error("Upstream Chrome CDP WebSocket is not open");
+    }
+    upstreamWs.send(JSON.stringify(obj));
+  };
+
+  const sendInternal = (
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+    callTimeoutMs = 5_000,
+  ): Promise<Record<string, unknown>> => {
+    if (upstreamWs.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error("Upstream Chrome CDP WebSocket is closed"));
+    }
+    const id = upstreamSeq++;
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingUpstream.delete(id);
+        reject(new Error(`Upstream CDP ${method} timed out after ${callTimeoutMs}ms`));
+      }, callTimeoutMs);
+      pendingUpstream.set(id, { kind: "internal", resolve, reject, timer });
+      try {
+        sendUpstreamRaw({
+          id,
+          method,
+          params,
+          ...(sessionId ? { sessionId } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        pendingUpstream.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  };
+
+  const attachOwnedTargetUpstream = async (tid: string): Promise<void> => {
+    if (!tid || attachedTargetIds.has(tid) || proxyClosing || proxyClosed) return;
+    attachedTargetIds.add(tid);
+    const res = await sendInternal("Target.attachToTarget", { targetId: tid, flatten: true }).catch((err) => {
+      attachedTargetIds.delete(tid);
+      throw err;
+    });
+    const sid = typeof res.sessionId === "string" ? res.sessionId : "";
+    if (sid) {
+      ownedSessions.add(sid);
+    }
+  };
+
+  upstreamWs.addEventListener("message", (ev) => {
+    const rawText =
+      typeof ev.data === "string"
+        ? ev.data
+        : Buffer.isBuffer(ev.data)
+        ? ev.data.toString("utf8")
+        : Buffer.from(ev.data as ArrayBuffer).toString("utf8");
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    // 1. Handle RPC replies
+    if (typeof msg.id === "number") {
+      const entry = pendingUpstream.get(msg.id);
+      if (!entry) return;
+      pendingUpstream.delete(msg.id);
+
+      if (entry.kind === "internal") {
+        clearTimeout(entry.timer);
+        if (msg.error) {
+          const errObj = msg.error as { message?: string };
+          entry.reject(new Error(errObj?.message || JSON.stringify(msg.error)));
+        } else {
+          entry.resolve((msg.result as Record<string, unknown>) ?? {});
+        }
+        return;
+      }
+
+      if (entry.method === "Target.createTarget") {
+        const tid = (msg.result as { targetId?: unknown } | undefined)?.targetId;
+        if (typeof tid === "string" && tid) {
+          ownedTargetIds.add(tid);
+          if (autoAttachRequestedByClient) {
+            void attachOwnedTargetUpstream(tid).catch(() => {});
+          }
+        }
+      } else if (entry.method === "Target.attachToBrowserTarget") {
+        const sid = (msg.result as { sessionId?: unknown } | undefined)?.sessionId;
+        if (typeof sid === "string" && sid) {
+          ownedSessions.add(sid);
+        }
+      }
+
+      sendToClient({ ...msg, id: entry.clientId });
+      return;
+    }
+
+    // 2. Handle CDP events
+    const method = typeof msg.method === "string" ? msg.method : "";
+    const outerSessionId = typeof msg.sessionId === "string" ? msg.sessionId : undefined;
+    const params = (msg.params as Record<string, unknown> | undefined) ?? {};
+
+    if (method === "Browser.downloadWillBegin" || method === "Browser.downloadProgress") {
+      return;
+    }
+
+    // Read-only target discovery events (from our internal Target.setDiscoverTargets):
+    // adopt child popups spawned by owned tabs, and never forward discovery noise to Playwright.
+    if (
+      !outerSessionId &&
+      (method === "Target.targetCreated" ||
+        method === "Target.targetInfoChanged" ||
+        method === "Target.targetDestroyed")
+    ) {
+      if (method === "Target.targetCreated") {
+        const ti = (params.targetInfo as Record<string, unknown> | undefined) ?? {};
+        const tid = typeof ti.targetId === "string" ? ti.targetId : "";
+        const openerId = typeof ti.openerId === "string" ? ti.openerId : "";
+        if (tid && openerId && ownedTargetIds.has(openerId)) {
+          ownedTargetIds.add(tid);
+          if (proxyClosing) {
+            void sendInternal("Target.closeTarget", { targetId: tid }).catch(() => {});
+          } else if (autoAttachRequestedByClient) {
+            void attachOwnedTargetUpstream(tid).catch(() => {});
+          }
+        }
+      } else if (method === "Target.targetDestroyed") {
+        const tid = typeof params.targetId === "string" ? params.targetId : "";
+        if (tid) attachedTargetIds.delete(tid);
+      }
+      return;
+    }
+
+    // Because root Target.setAutoAttach is NEVER sent to Chrome, every Target.attachedToTarget
+    // arriving from Chrome is either one of our explicit `Target.attachToTarget` calls on an
+    // owned tab or a subframe/worker auto-attached by Playwright's per-page Target.setAutoAttach!
+    if (method === "Target.attachedToTarget") {
+      const childSid = typeof params.sessionId === "string" ? params.sessionId : "";
+      const ti = (params.targetInfo as Record<string, unknown> | undefined) ?? {};
+      const tid = typeof ti.targetId === "string" ? ti.targetId : "";
+      if (proxyClosing && !outerSessionId && tid && ownedTargetIds.has(tid)) {
+        void sendInternal("Target.closeTarget", { targetId: tid }).catch(() => {});
+        return;
+      }
+      if (childSid) {
+        ownedSessions.add(childSid);
+      }
+      sendToClient(msg);
+      return;
+    }
+
+    if (method === "Target.detachedFromTarget") {
+      const childSid = typeof params.sessionId === "string" ? params.sessionId : "";
+      if (childSid) ownedSessions.delete(childSid);
+      const tid = typeof params.targetId === "string" ? params.targetId : "";
+      if (tid) attachedTargetIds.delete(tid);
+      sendToClient(msg);
+      return;
+    }
+
+    if (outerSessionId && !ownedSessions.has(outerSessionId)) {
+      return;
+    }
+
+    sendToClient(msg);
+  });
+
+  upstreamWs.addEventListener("close", () => {
+    for (const [, entry] of pendingUpstream) {
+      if (entry.kind === "internal") {
+        clearTimeout(entry.timer);
+        entry.reject(new Error("Upstream Chrome CDP WebSocket closed"));
+      }
+    }
+    pendingUpstream.clear();
+    if (clientSocket && !clientSocket.destroyed) {
+      try {
+        clientSocket.end(encodeWsFrame(0x8, Buffer.alloc(0)));
+      } catch {}
+      clientSocket.destroy();
+    }
+  });
+
+  const handleClientJson = (rawJson: string) => {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(rawJson) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const clientId = msg.id;
+    const method = typeof msg.method === "string" ? msg.method : "";
+    const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : undefined;
+    const params =
+      msg.params && typeof msg.params === "object"
+        ? { ...(msg.params as Record<string, unknown>) }
+        : {};
+
+    if (typeof clientId !== "number" || !method) return;
+
+    const replySuccess = (result: Record<string, unknown> = {}) => {
+      sendToClient({
+        id: clientId,
+        ...(sessionId ? { sessionId } : {}),
+        result,
+      });
+    };
+
+    // Never allow Playwright to redirect user profile downloads, quit Chrome, resize the user's
+    // window, or activate/focus any tab.
+    if (
+      method === "Browser.setDownloadBehavior" ||
+      method === "Browser.close" ||
+      method === "Page.bringToFront" ||
+      method === "Target.activateTarget"
+    ) {
+      replySuccess({});
+      return;
+    }
+    if (method === "Browser.setWindowBounds") {
+      sendToClient({
+        id: clientId,
+        ...(sessionId ? { sessionId } : {}),
+        error: { code: -32000, message: "real-chrome refuses Browser.setWindowBounds" },
+      });
+      return;
+    }
+
+    // Intercept root-level Target.setAutoAttach so Chrome NEVER attaches a debugger session to
+    // pre-existing user tabs or extension service workers in the first place! Instead, enable
+    // read-only Target.setDiscoverTargets (for child-popup detection) and explicitly attach ONLY
+    // `ownedTargetIds` via `Target.attachToTarget`.
+    if (method === "Target.setAutoAttach" && !sessionId) {
+      autoAttachRequestedByClient = Boolean(params.autoAttach);
+      void (async () => {
+        try {
+          if (autoAttachRequestedByClient) {
+            await sendInternal("Target.setDiscoverTargets", { discover: true });
+            for (const tid of Array.from(ownedTargetIds)) {
+              await attachOwnedTargetUpstream(tid);
+            }
+          }
+          replySuccess({});
+        } catch (err) {
+          sendToClient({
+            id: clientId,
+            error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+          });
+        }
+      })();
+      return;
+    }
+
+    let outParams = params;
+    if (method === "Target.createTarget") {
+      outParams = { ...params, background: true };
+    }
+
+    const upstreamId = upstreamSeq++;
+    pendingUpstream.set(upstreamId, { kind: "client", clientId, method });
+    try {
+      sendUpstreamRaw({
+        id: upstreamId,
+        method,
+        params: outParams,
+        ...(sessionId ? { sessionId } : {}),
+      });
+    } catch (err) {
+      pendingUpstream.delete(upstreamId);
+      sendToClient({
+        id: clientId,
+        ...(sessionId ? { sessionId } : {}),
+        error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+      });
+    }
+  };
+
+  const secretPath = `/devtools/browser/${randomUUID()}`;
+  let clientAccepted = false;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on("upgrade", (req, socket: Socket, head: Buffer) => {
+    if (clientAccepted || req.url !== secretPath) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const keyHeader = req.headers["sec-websocket-key"];
+    const key = Array.isArray(keyHeader) ? keyHeader[0] : keyHeader;
+    if (!key) {
+      socket.destroy();
+      return;
+    }
+    clientAccepted = true;
+    clientSocket = socket;
+    socket.setNoDelay(true);
+
+    const accept = createHash("sha1")
+      .update(`${key.trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "\r\n",
+      ].join("\r\n"),
+    );
+
+    let recvBuf: Buffer = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+    let fragments: Buffer[] = [];
+
+    const drainBuffer = () => {
+      while (recvBuf.length > 0) {
+        let frame: ParsedWsFrame | null;
+        try {
+          frame = decodeOneWsFrame(recvBuf);
+        } catch {
+          socket.destroy();
+          return;
+        }
+        if (!frame) break;
+        recvBuf = recvBuf.subarray(frame.totalBytes);
+
+        if (frame.opcode === 0x8) {
+          try {
+            socket.end(encodeWsFrame(0x8, Buffer.alloc(0)));
+          } catch {}
+          socket.destroy();
+          return;
+        }
+        if (frame.opcode === 0x9) {
+          if (!socket.destroyed && socket.writable) {
+            socket.write(encodeWsFrame(0x0a, frame.payload));
+          }
+          continue;
+        }
+        if (frame.opcode === 0x0a) {
+          continue;
+        }
+        if (frame.opcode === 0x1 || frame.opcode === 0x2 || frame.opcode === 0x0) {
+          fragments.push(frame.payload);
+          if (frame.fin) {
+            const fullText = Buffer.concat(fragments).toString("utf8");
+            fragments = [];
+            handleClientJson(fullText);
+          }
+        }
+      }
+    };
+
+    if (recvBuf.length > 0) {
+      drainBuffer();
+    }
+    socket.on("data", (chunk: Buffer) => {
+      recvBuf = recvBuf.length === 0 ? chunk : Buffer.concat([recvBuf, chunk]);
+      drainBuffer();
+    });
+    socket.on("error", () => {});
+  });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.removeListener("error", reject);
+        resolve();
+      });
+    });
+
+    // Open bp's dedicated initial background tab BEFORE Playwright connects so its targetId is
+    // already registered in `ownedTargetIds` when Playwright sends `Target.setAutoAttach`.
+    const initialCreated = await sendInternal(
+      "Target.createTarget",
+      { url: "about:blank", background: true },
+      undefined,
+      timeoutMs,
+    );
+    const initialTargetId = String(initialCreated.targetId ?? "");
+    if (!initialTargetId) {
+      throw new Error("Chrome Target.createTarget did not return a targetId");
+    }
+    ownedTargetIds.add(initialTargetId);
+
+    const port = (server.address() as AddressInfo).port;
+    const localWsUrl = `ws://127.0.0.1:${port}${secretPath}`;
+
+    const closeProxyServer = async () => {
+      if (clientSocket && !clientSocket.destroyed) {
+        try {
+          clientSocket.end(encodeWsFrame(0x8, Buffer.alloc(0)));
+        } catch {}
+        clientSocket.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 1_000);
+        server.close(() => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+    };
+
+    const drainAndCloseAll = async () => {
+      if (proxyClosed) return;
+      proxyClosing = true;
+      await closeProxyServer();
+
+      if (upstreamWs.readyState === WebSocket.OPEN) {
+        // Repeatedly sweep Target.getTargets so any owned tab or late child popup (`openerId` in
+        // `ownedTargetIds`) is closed before disconnecting the upstream WebSocket.
+        for (let pass = 0; pass < 6 && upstreamWs.readyState === WebSocket.OPEN; pass++) {
+          for (const tid of Array.from(ownedTargetIds)) {
+            await sendInternal("Target.closeTarget", { targetId: tid }, undefined, 2_000).catch(() => {});
+          }
+          const targetsRes = await sendInternal("Target.getTargets", {}, undefined, 2_000).catch(() => null);
+          if (!targetsRes) break;
+          const infos = Array.isArray(targetsRes.targetInfos)
+            ? (targetsRes.targetInfos as Array<{ targetId?: string; openerId?: string }>)
+            : [];
+          let remaining = 0;
+          for (const info of infos) {
+            const tid = typeof info.targetId === "string" ? info.targetId : "";
+            const opener = typeof info.openerId === "string" ? info.openerId : "";
+            if (tid && opener && ownedTargetIds.has(opener)) {
+              ownedTargetIds.add(tid);
+            }
+            if (tid && ownedTargetIds.has(tid)) {
+              remaining++;
+            }
+          }
+          if (remaining === 0) break;
+          await sleep(40);
+        }
+      }
+
+      proxyClosed = true;
+      try {
+        upstreamWs.close();
+      } catch {}
+    };
+
+    return {
+      localWsUrl,
+      initialTargetId,
+      ownedTargetIds,
+      async createOwnedBackgroundTarget(markerUrl: string): Promise<string> {
+        if (proxyClosing || proxyClosed) {
+          throw new Error("real-chrome session is closing");
+        }
+        const res = await sendInternal(
+          "Target.createTarget",
+          { url: markerUrl, background: true },
+          undefined,
+          timeoutMs,
+        );
+        const tid = String(res.targetId ?? "");
+        if (!tid) throw new Error("Chrome Target.createTarget did not return a targetId");
+        ownedTargetIds.add(tid);
+        if (autoAttachRequestedByClient) {
+          await attachOwnedTargetUpstream(tid);
+        }
+        return tid;
+      },
+      markClosing() {
+        proxyClosing = true;
+      },
+      drainAndCloseAll,
+    };
+  } catch (err) {
+    try {
+      server.close();
+    } catch {}
+    for (const tid of Array.from(ownedTargetIds)) {
+      await sendInternal("Target.closeTarget", { targetId: tid }, undefined, 2_000).catch(() => {});
+    }
+    try {
+      upstreamWs.close();
+    } catch {}
+    throw err;
+  }
+}
+
+/**
+ * Attach to a running Google Chrome instance over CDP on `127.0.0.1` via an in-process
+ * target-isolating CDP filter proxy, open a dedicated background tab (`Target.createTarget`
+ * with `background: true`), and track strictly the tabs opened by this `bp` session so
+ * pre-existing user tabs are never attached, modified, listed, focused, or closed.
  */
 export async function connectRealChrome(
   options: RealChromeLaunchOptions = {},
@@ -315,18 +1073,11 @@ export async function connectRealChrome(
 
   const timeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
   const wsUrl = await discoverChromeCdpWsUrl(options, deps);
+  const proxy = await startLocalCdpFilterProxy(wsUrl, timeoutMs, options.sessionName);
   const connectFn = deps.connectOverCDP ?? ((url, opts) => chromium.connectOverCDP(url, opts));
 
-  let browser: Browser;
-  try {
-    browser = await connectFn(wsUrl, { timeout: timeoutMs });
-  } catch (err) {
-    throw formatAttachError(err, wsUrl, timeoutMs, options.sessionName);
-  }
-
-  let browserCdp: CDPSession | undefined;
+  let browser: Browser | undefined;
   const ownedPages: Page[] = [];
-  const ownedTargets = new Set<string>();
   const pageTargetIds = new WeakMap<Page, string>();
   const instrumentedPages = new WeakSet<Page>();
   const pendingTabCreates = new Set<Promise<Page>>();
@@ -343,7 +1094,6 @@ export async function connectRealChrome(
   const attachOwnedPageListeners = (page: Page, targetId?: string) => {
     if (targetId) {
       pageTargetIds.set(page, targetId);
-      ownedTargets.add(targetId);
     }
     if (!ownedPages.includes(page)) {
       ownedPages.push(page);
@@ -385,15 +1135,22 @@ export async function connectRealChrome(
       });
     }
 
-    // Track any popup spawned by a bp-owned tab so session destroy cleans it up too.
+    // Even if a child popup ever bypassed the DOM guard, record it even during teardown so
+    // `close()` closes it rather than dropping the reference.
     page.on("popup", (popup) => {
-      if (closing || closed) return;
+      if (closed) return;
+      if (closing) {
+        void popup.close().catch(() => {});
+        return;
+      }
       attachOwnedPageListeners(popup);
     });
 
     page.on("close", () => {
       const tid = pageTargetIds.get(page);
-      if (tid) ownedTargets.delete(tid);
+      if (tid && !closing) {
+        proxy.ownedTargetIds.delete(tid);
+      }
       const idx = ownedPages.indexOf(page);
       if (idx >= 0) ownedPages.splice(idx, 1);
       if (!closing && !closed && activePage === page && ownedPages.length > 0) {
@@ -402,7 +1159,7 @@ export async function connectRealChrome(
     });
   };
 
-  const createOwnedBackgroundPage = async (ctx: BrowserContext, cdp: CDPSession): Promise<Page> => {
+  const createAdditionalBackgroundPage = async (ctx: BrowserContext): Promise<Page> => {
     if (closing || closed) {
       throw new Error("real-chrome session is closing");
     }
@@ -414,16 +1171,7 @@ export async function connectRealChrome(
       };
       ctx.on("page", onPage);
       try {
-        // Create strictly with background: true so Chrome never activates the tab or raises the window.
-        // Match the attached Playwright Page by unique about:blank#__bp_<uuid> marker rather than
-        // calling context.newCDPSession(page).detach() (which emits Target.detachedFromTarget by
-        // targetId and causes Playwright's CRBrowser._onDetachedFromTarget to mark pages closed).
-        const { targetId } = (await cdp.send("Target.createTarget", {
-          url: markerUrl,
-          background: true,
-        })) as { targetId: string };
-        ownedTargets.add(targetId);
-
+        const targetId = await proxy.createOwnedBackgroundTarget(markerUrl);
         const deadline = Date.now() + timeoutMs;
         while (Date.now() <= deadline) {
           const candidates = [...seenFromEvent, ...ctx.pages()];
@@ -455,28 +1203,42 @@ export async function connectRealChrome(
   };
 
   try {
+    try {
+      browser = await connectFn(proxy.localWsUrl, { timeout: timeoutMs });
+    } catch (err) {
+      throw formatAttachError(err, wsUrl, timeoutMs, options.sessionName);
+    }
+
     const context = browser.contexts()[0];
     if (!context) {
       throw new Error("Connected to Chrome over CDP, but no default BrowserContext was exposed.");
     }
-    browserCdp = await browser.newBrowserCDPSession();
-    const initialPage = await createOwnedBackgroundPage(context, browserCdp);
+
+    // Install popup & foreground-target guard for all future documents/frames on bp-owned tabs
+    // (safe because the CDP proxy attaches ONLY bp-owned tabs to `context`).
+    await context.addInitScript(OWNED_TAB_POPUP_GUARD_SCRIPT);
+
+    let initialPage: Page | undefined = context.pages()[0];
+    const deadline = Date.now() + timeoutMs;
+    while (!initialPage && Date.now() <= deadline) {
+      await sleep(25);
+      initialPage = context.pages()[0];
+    }
+    if (!initialPage) {
+      throw new Error("Timed out waiting for initial background Chrome tab to initialize.");
+    }
+
+    await initialPage.evaluate(OWNED_TAB_POPUP_GUARD_SCRIPT).catch(() => {});
+    attachOwnedPageListeners(initialPage, proxy.initialTargetId);
     activePage = initialPage;
 
+    const connectedBrowser = browser;
     const closeOwnedPage = async (page: Page) => {
       const tid = pageTargetIds.get(page);
-      // page.close() sends Target.closeTarget on Playwright's root session AND waits for Chrome's
-      // Target.detachedFromTarget confirmation before resolving. Fall back to browserCdp if needed.
       if (!page.isClosed()) {
-        await page.close().catch(async () => {
-          if (tid && browserCdp) {
-            await browserCdp.send("Target.closeTarget", { targetId: tid }).catch(() => {});
-          }
-        });
-      } else if (tid && browserCdp) {
-        await browserCdp.send("Target.closeTarget", { targetId: tid }).catch(() => {});
+        await page.close().catch(() => {});
       }
-      if (tid) ownedTargets.delete(tid);
+      if (tid) proxy.ownedTargetIds.delete(tid);
       const idx = ownedPages.indexOf(page);
       if (idx >= 0) ownedPages.splice(idx, 1);
     };
@@ -484,11 +1246,11 @@ export async function connectRealChrome(
     return {
       kind: "real-chrome",
       wsUrl,
-      browser,
+      browser: connectedBrowser,
       context,
       currentPage: () => activePage,
       currentUrl: () => (activePage && !activePage.isClosed() ? activePage.url() : ""),
-      ownedTargetIds: () => ownedTargets,
+      ownedTargetIds: () => proxy.ownedTargetIds,
 
       async tabs(tabOpts = {}): Promise<{ text: string; data?: RealChromeTabInfo[] }> {
         const act = tabOpts.action ?? "list";
@@ -509,8 +1271,7 @@ export async function connectRealChrome(
         }
 
         if (act === "new") {
-          if (!browserCdp) throw new Error("real-chrome CDP session is closed");
-          const newPage = await createOwnedBackgroundPage(context, browserCdp);
+          const newPage = await createAdditionalBackgroundPage(context);
           setActivePage(newPage);
           if (tabOpts.url) {
             await newPage.goto(tabOpts.url, { waitUntil: "domcontentloaded" });
@@ -524,7 +1285,6 @@ export async function connectRealChrome(
               `Invalid tab index. Valid range: 0-${Math.max(0, ownedPages.length - 1)} (real-chrome manages only tabs opened by this bp session)`,
             );
           }
-          // Switch bp's target Page WITHOUT calling page.bringToFront() so focus is never stolen.
           setActivePage(ownedPages[tabOpts.index]);
           return { text: `Switched to tab ${tabOpts.index}: ${redactInventoryUrl(activePage.url())}` };
         }
@@ -554,53 +1314,28 @@ export async function connectRealChrome(
       async close(): Promise<void> {
         if (closePromise) return closePromise;
         closing = true;
+        proxy.markClosing();
         closePromise = (async () => {
           if (closed) return;
           if (pendingTabCreates.size > 0) {
             await Promise.allSettled(Array.from(pendingTabCreates));
           }
-          const pagesSnapshot = [...ownedPages];
-          const extraTargets = new Set(ownedTargets);
-          ownedPages.length = 0;
-          ownedTargets.clear();
-
-          for (const p of pagesSnapshot) {
-            const tid = pageTargetIds.get(p);
-            if (tid) extraTargets.delete(tid);
+          while (ownedPages.length > 0) {
+            const p = ownedPages.shift()!;
             if (!p.isClosed()) {
-              await p.close().catch(async () => {
-                if (tid && browserCdp) {
-                  await browserCdp.send("Target.closeTarget", { targetId: tid }).catch(() => {});
-                }
-              });
-            } else if (tid && browserCdp) {
-              await browserCdp.send("Target.closeTarget", { targetId: tid }).catch(() => {});
+              await p.close().catch(() => {});
             }
           }
-          // Close any target whose Target.createTarget succeeded before its Page finished attaching.
-          if (browserCdp) {
-            for (const tid of extraTargets) {
-              await browserCdp.send("Target.closeTarget", { targetId: tid }).catch(() => {});
-            }
-            await browserCdp.detach().catch(() => {});
-          }
+          await connectedBrowser.close().catch(() => {});
+          await proxy.drainAndCloseAll();
           closed = true;
-          // On a connectOverCDP Browser, browser.close() closes ONLY the WebSocket transport
-          // and never sends Browser.close or closes Chrome's default context / user tabs.
-          await browser.close().catch(() => {});
         })();
         return closePromise;
       },
     };
   } catch (err) {
-    // Clean up any tab we already opened before failing setup, then disconnect cleanly.
-    if (browserCdp) {
-      for (const tid of ownedTargets) {
-        await browserCdp.send("Target.closeTarget", { targetId: tid }).catch(() => {});
-      }
-      await browserCdp.detach().catch(() => {});
-    }
-    await browser.close().catch(() => {});
+    await browser?.close().catch(() => {});
+    await proxy.drainAndCloseAll().catch(() => {});
     throw err;
   }
 }

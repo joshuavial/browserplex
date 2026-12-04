@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -42,6 +42,7 @@ async function queryChromeTargets(wsUrl: string): Promise<Array<{ targetId: stri
 
 describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless user-data-dir)", () => {
   let userDataDir = "";
+  let userDownloadsDir = "";
   let outDir = "";
   let chromeProc: ChildProcess | undefined;
   let server: http.Server | undefined;
@@ -49,21 +50,71 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
   let cdpPort = 0;
   let cdpWsUrl = "";
   let userTabLoaded = false;
+  let latestUserTabState: { isDark: boolean; darkFlips: number } | null = null;
+  let triggerUserDownloadOnNextPoll = false;
 
   beforeAll(async () => {
     await access(CHROME_BIN);
     userDataDir = await mkdtemp(join(tmpdir(), "bp-real-chrome-throwaway-"));
+    userDownloadsDir = await mkdtemp(join(tmpdir(), "bp-real-chrome-user-dl-"));
     outDir = await mkdtemp(join(tmpdir(), "bp-real-chrome-shots-"));
+
+    // Seed throwaway Chrome profile's native download directory so we can prove attaching bp
+    // does NOT hijack user downloads into Playwright's temporary artifactsDir.
+    await mkdir(join(userDataDir, "Default"), { recursive: true });
+    await writeFile(
+      join(userDataDir, "Default", "Preferences"),
+      JSON.stringify({
+        download: {
+          default_directory: userDownloadsDir,
+          prompt_for_download: false,
+          directory_upgrade: true,
+        },
+      }),
+      "utf8",
+    );
 
     server = http.createServer((req, res) => {
       const url = req.url ?? "/";
+      if (url.startsWith("/user-poll")) {
+        const parsed = new URL(url, "http://127.0.0.1");
+        latestUserTabState = {
+          isDark: parsed.searchParams.get("dark") === "1",
+          darkFlips: Number(parsed.searchParams.get("flips") ?? "0"),
+        };
+        const doDownload = triggerUserDownloadOnNextPoll;
+        triggerUserDownloadOnNextPoll = false;
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify({ triggerDownload: doDownload }));
+        return;
+      }
+      if (url.startsWith("/user-download-file")) {
+        res.writeHead(200, {
+          "content-type": "text/plain",
+          "content-disposition": 'attachment; filename="user-native-download.txt"',
+        });
+        res.end("USER_DOWNLOAD_PRESERVED_OK");
+        return;
+      }
       if (url.startsWith("/user-tab")) {
         userTabLoaded = true;
         res.writeHead(200, { "content-type": "text/html" });
         res.end(
           `<!doctype html><html><head><title>User Private Tab</title></head>` +
             `<body style="margin:0;height:2400px;"><h1>Do Not Touch User Tab</h1>` +
-            `<script>console.log("USER_PRIVATE_CONSOLE"); setInterval(() => console.log("USER_HEARTBEAT"), 200);</script>` +
+            `<a id="dl-link" href="/user-download-file" download="user-native-download.txt">Download</a>` +
+            `<script>` +
+            `console.log("USER_PRIVATE_CONSOLE");` +
+            `let flips = 0;` +
+            `const mq = window.matchMedia("(prefers-color-scheme: dark)");` +
+            `mq.addEventListener("change", () => { flips++; });` +
+            `setInterval(async () => {` +
+            `  console.log("USER_HEARTBEAT");` +
+            `  const r = await fetch("/user-poll?dark=" + (mq.matches ? "1" : "0") + "&flips=" + flips);` +
+            `  const j = await r.json();` +
+            `  if (j.triggerDownload) document.getElementById("dl-link").click();` +
+            `}, 150);` +
+            `</script>` +
             `</body></html>`,
         );
         return;
@@ -96,7 +147,7 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
       </form>
       <select id="sort"><option value="recent">Recent</option><option value="top">Top</option></select>
       <iframe id="child-frame" src="/embed-frame" style="width:300px;height:80px;border:1px solid #ccc;"></iframe>
-      <a href="/second">Open Second Page</a>
+      <a id="blank-link" href="/second" target="_blank">Open Target Blank</a>
       <div style="margin-top:1800px;" id="bottom-marker">Bottom of feed</div>
     </main>
     <script>console.log("BP_FEED_READY");</script>
@@ -109,6 +160,7 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     baseUrl = `http://127.0.0.1:${srvPort}`;
 
     // Launch throwaway Chrome ONLY with --user-data-dir <tmpdir> --remote-debugging-port 0 --headless=new
+    // plus --force-dark-mode so /user-tab starts in dark mode and we prove bp never flips it to light!
     chromeProc = spawn(
       CHROME_BIN,
       [
@@ -116,6 +168,8 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
         "--remote-debugging-port=0",
         "--no-first-run",
         "--no-default-browser-check",
+        "--force-dark-mode",
+        "--enable-features=WebContentsForceDark",
         "--headless=new",
         `${baseUrl}/user-tab?oauth_token=secret_user_tok#private`,
       ],
@@ -137,10 +191,11 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     expect(cdpPort).toBeGreaterThan(0);
     expect(cdpWsUrl).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\//);
 
-    for (let i = 0; i < 100 && !userTabLoaded; i++) {
+    for (let i = 0; i < 100 && (!userTabLoaded || !latestUserTabState); i++) {
       await sleep(50);
     }
     expect(userTabLoaded).toBe(true);
+    expect(latestUserTabState).toEqual({ isDark: true, darkFlips: 0 });
   }, 90_000);
 
   afterAll(async () => {
@@ -154,16 +209,30 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
       await new Promise<void>((r) => server!.close(() => r()));
     }
     if (userDataDir) await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+    if (userDownloadsDir) await rm(userDownloadsDir, { recursive: true, force: true }).catch(() => {});
     if (outDir) await rm(outDir, { recursive: true, force: true }).catch(() => {});
   });
 
-  it("attaches via DevToolsActivePort, drives Page-based commands in a background tab, isolates console/network/tabs from user tabs, and leaves user tabs intact on destroy", async () => {
+  it("attaches via DevToolsActivePort, preserves user-tab dark mode & native downloads, blocks foreground popups, drives Page-based commands, and leaves user tabs intact on destroy", async () => {
     const created = await actions.sessionCreate({
       name: "live-chrome",
       type: "real-chrome",
       chromeUserDataDir: userDataDir,
     });
     expect(created.text).toContain(cdpWsUrl);
+
+    // Trigger a download on /user-tab WHILE bp is attached, and verify /user-tab dark mode never flipped!
+    triggerUserDownloadOnNextPoll = true;
+    let downloadedContent = "";
+    for (let i = 0; i < 60; i++) {
+      try {
+        downloadedContent = await readFile(join(userDownloadsDir, "user-native-download.txt"), "utf8");
+        if (downloadedContent === "USER_DOWNLOAD_PRESERVED_OK") break;
+      } catch {}
+      await sleep(100);
+    }
+    expect(downloadedContent).toBe("USER_DOWNLOAD_PRESERVED_OK");
+    expect(latestUserTabState).toEqual({ isDark: true, darkFlips: 0 });
 
     const feedUrl = `${baseUrl}/?feed_token=live_tok#section`;
     const nav = await actions.browserNavigate({ session: "live-chrome", url: feedUrl });
@@ -192,7 +261,6 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     expect(likeRef).toBeDefined();
     expect(inputRef).toBeDefined();
 
-    // Click & type+submit via @ref
     await actions.browserClick({ session: "live-chrome", selector: `@${likeRef![0]}` });
     const countText = await actions.browserText({ session: "live-chrome", selector: "#count" });
     expect(countText.text).toBe("Likes: 1");
@@ -229,17 +297,19 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
       sort: "top",
     });
 
-    // Scroll works directly on bp's background tab in real-chrome!
+    // Scroll works directly on bp's background tab
     const scrolled = await actions.browserScroll({ session: "live-chrome", direction: "down", amount: 700 });
     expect((scrolled.data as { scrollY: number }).scrollY).toBe(700);
 
-    // Tab-local prefers-color-scheme emulation works on bp's tab
-    await actions.browserEmulateMedia({ session: "live-chrome", colorScheme: "dark" });
-    const isDark = await actions.browserEvaluate({
+    // Tab-local prefers-color-scheme emulation works on bp's tab WITHOUT touching /user-tab
+    await actions.browserEmulateMedia({ session: "live-chrome", colorScheme: "light" });
+    const bpIsLight = await actions.browserEvaluate({
       session: "live-chrome",
-      script: "window.matchMedia('(prefers-color-scheme: dark)').matches",
+      script: "window.matchMedia('(prefers-color-scheme: light)').matches",
     });
-    expect(isDark.data).toBe(true);
+    expect(bpIsLight.data).toBe(true);
+    await sleep(250);
+    expect(latestUserTabState).toEqual({ isDark: true, darkFlips: 0 });
     await actions.browserEmulateMedia({ session: "live-chrome", colorScheme: "system" });
 
     // Screenshot (viewport + full-page) works on bp's background tab
@@ -253,8 +323,7 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     const pngBytes = await readFile(shotPath);
     expect(Array.from(pngBytes.subarray(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
 
-    // Console & network capture ONLY bp's tabs, never /user-tab's heartbeat logs
-    await sleep(350);
+    // Console & network capture ONLY bp's tabs, never /user-tab's heartbeat/poll traffic
     const consoleOut = await actions.browserConsoleMessages({ session: "live-chrome" });
     expect(consoleOut.text).toContain("BP_FEED_READY");
     expect(consoleOut.text).not.toContain("USER_PRIVATE_CONSOLE");
@@ -263,22 +332,32 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     const netOut = await actions.browserNetworkRequests({ session: "live-chrome" });
     expect(netOut.text).toContain(`${baseUrl}/`);
     expect(netOut.text).not.toContain("/user-tab");
+    expect(netOut.text).not.toContain("/user-poll");
 
-    // Tabs: lists ONLY bp-owned tabs (never /user-tab), supports new/switch/close
-    const tabs1 = await actions.browserTabs({ session: "live-chrome", action: "list" });
-    expect(tabs1.text).toBe(`Tabs (1):\n0: ${baseUrl}/ [active]`);
-    expect(tabs1.text).not.toContain("user-tab");
+    // Foreground popup prevention: window.open() returns null and <a target="_blank"> navigates in-place!
+    const winOpenResult = await actions.browserEvaluate({
+      session: "live-chrome",
+      script: "window.open('/second', '_blank', 'popup,width=400,height=300')",
+    });
+    expect(winOpenResult.data).toBeNull();
 
-    await actions.browserTabs({ session: "live-chrome", action: "new", url: `${baseUrl}/second?k=v` });
-    const secondTitle = await actions.browserEvaluate({ session: "live-chrome", script: "document.title" });
-    expect(secondTitle.data).toBe("Second Chrome Tab");
+    await actions.browserClick({ session: "live-chrome", selector: "#blank-link" });
+    await actions.browserWaitFor({ session: "live-chrome", selector: "h1" });
+    const afterBlankClickTitle = await actions.browserEvaluate({
+      session: "live-chrome",
+      script: "document.title",
+    });
+    expect(afterBlankClickTitle.data).toBe("Second Chrome Tab");
 
+    // Verify Chrome STILL has only 2 page targets total (/user-tab + bp's 1 background tab)!
+    const pageTargetsAfterBlank = (await queryChromeTargets(cdpWsUrl)).filter((t) => t.type === "page");
+    expect(pageTargetsAfterBlank).toHaveLength(2);
+
+    // Tabs: lists ONLY bp-owned tabs, supports new/switch/close
+    await actions.browserTabs({ session: "live-chrome", action: "new", url: `${baseUrl}/?second_tab=1` });
     const tabs2 = await actions.browserTabs({ session: "live-chrome", action: "list" });
-    expect(tabs2.text).toBe(`Tabs (2):\n0: ${baseUrl}/\n1: ${baseUrl}/second [active]`);
-
+    expect(tabs2.text).toBe(`Tabs (2):\n0: ${baseUrl}/second\n1: ${baseUrl}/ [active]`);
     await actions.browserTabs({ session: "live-chrome", action: "switch", index: 0 });
-    const firstTitle = await actions.browserEvaluate({ session: "live-chrome", script: "document.title" });
-    expect(firstTitle.data).toBe("Local Chrome CDP Feed");
 
     // Unsupported commands fail with explicit errors
     await expect(actions.storageSave({ session: "live-chrome", domain: "127.0.0.1" })).rejects.toThrow(
@@ -291,9 +370,13 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
       /not supported for real-chrome/,
     );
 
-    // Destroy bp session -> closes ONLY bp's 2 background tabs, leaves Chrome alive and /user-tab intact!
+    // Destroy bp session -> closes ONLY bp's 2 background tabs, leaves Chrome alive, /user-tab intact, and user download preserved!
     await actions.sessionDestroy({ name: "live-chrome" });
     expect(chromeProc?.exitCode).toBeNull();
+    expect(await readFile(join(userDownloadsDir, "user-native-download.txt"), "utf8")).toBe(
+      "USER_DOWNLOAD_PRESERVED_OK",
+    );
+    expect(latestUserTabState).toEqual({ isDark: true, darkFlips: 0 });
 
     const remainingPageUrls = (await queryChromeTargets(cdpWsUrl))
       .filter((t) => t.type === "page")
