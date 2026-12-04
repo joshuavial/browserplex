@@ -1,5 +1,6 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,12 +9,14 @@ import { decodeFrame, encodeFrame } from "../core/tauri.js";
 import {
   buildKeyChordActions,
   connectRealFirefox,
+  defaultFindProfileOwnerPids,
   defaultStartFirefoxBackground,
   deserializeBidiValue,
   discoverBidiWsUrls,
   parseProfilesIni,
   protectedRealFirefoxPids,
   resolveDefaultProfileFromIni,
+  resolveLsofBinary,
   validateLoopbackWsUrl,
 } from "../core/real-firefox.js";
 import { findOrphans, listProcesses, updateLedger } from "../core/reaper.js";
@@ -510,10 +513,16 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     await session.close();
   });
 
-  it("never quits unrelated running profiles on --firefox-profile --relaunch and refuses ambiguous default --relaunch", async () => {
+  it("never quits unrelated running profiles whose owner is known on --firefox-profile --relaunch and refuses ambiguous default --relaunch", async () => {
     const targetProf = await mkdtemp(join(tmpdir(), "bp-ff-unopened-prof-"));
     const rootDir = await mkdtemp(join(tmpdir(), "bp-ff-ambig-root-"));
     tempDirs.push(targetProf, rootDir);
+    const personalProf = join(rootDir, "Profiles", "personal.default-release");
+    await mkdir(personalProf, { recursive: true });
+    await writeFile(
+      join(rootDir, "profiles.ini"),
+      ["[Profile0]", "Name=personal", "IsRelative=1", "Path=Profiles/personal.default-release", "Default=1"].join("\n"),
+    );
 
     const requestGracefulQuit = vi.fn();
     let srv: Awaited<ReturnType<typeof startFakeBidiServer>> | undefined;
@@ -523,13 +532,14 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
       await writeFile(join(targetProf, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srv.port }));
     });
 
-    // Target profile is NOT running (findProfileOwnerPids => []), while personal Firefox (8800) IS running:
+    // Target profile is NOT running, while personal Firefox (8800) IS proven to own personalProf:
     const s = await connectRealFirefox(
       { sessionName: "isolated", profileDir: targetProf, relaunch: true, startupTimeoutMs: 5000 },
       undefined,
       {
+        firefoxProfilesRoot: rootDir,
         findRunningFirefoxPids: async () => [8800],
-        findProfileOwnerPids: async () => [],
+        findProfileOwnerPids: async (dir) => (dir === personalProf ? [8800] : []),
         requestGracefulQuit,
         startFirefoxBackground,
       },
@@ -552,6 +562,349 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
       ),
     ).rejects.toThrow(/multiple Firefox instances are running/);
     expect(requestGracefulQuit).not.toHaveBeenCalled();
+  });
+
+  it("resolves absolute lsof without /usr/sbin on PATH and resolves Linux lsof candidates safely", async () => {
+    const fakeDirs = await mkdtemp(join(tmpdir(), "bp-ff-lsof-dirs-"));
+    tempDirs.push(fakeDirs);
+    const fakeUsrBin = join(fakeDirs, "usr-bin");
+    const fakePathBin = join(fakeDirs, "custom-bin");
+    await mkdir(fakeUsrBin, { recursive: true });
+    await mkdir(fakePathBin, { recursive: true });
+
+    await expect(
+      resolveLsofBinary({ platform: "linux", searchDirs: [fakeUsrBin], pathEnv: ".:relative/bin" }),
+    ).rejects.toThrow(/'lsof' executable not found/);
+
+    const pathLsof = join(fakePathBin, "lsof");
+    await writeFile(pathLsof, "#!/bin/sh\nexit 0\n");
+    await chmod(pathLsof, 0o755);
+    expect(
+      await resolveLsofBinary({ platform: "linux", searchDirs: [fakeUsrBin], pathEnv: `.:${fakePathBin}` }),
+    ).toBe(pathLsof);
+
+    const usrBinLsof = join(fakeUsrBin, "lsof");
+    await writeFile(usrBinLsof, "#!/bin/sh\nexit 0\n");
+    await chmod(usrBinLsof, 0o755);
+    expect(
+      await resolveLsofBinary({ platform: "linux", searchDirs: [fakeUsrBin], pathEnv: fakePathBin }),
+    ).toBe(usrBinLsof);
+
+    // Prove real defaultFindProfileOwnerPids finds a locked .parentlock even when /usr/sbin is missing from PATH:
+    const lockedProf = await mkdtemp(join(tmpdir(), "bp-ff-parentlock-"));
+    tempDirs.push(lockedProf);
+    const lockFile = join(lockedProf, ".parentlock");
+    await writeFile(lockFile, "");
+
+    const holder = spawn(
+      process.execPath,
+      [
+        "-e",
+        "const fs = require('node:fs'); const fd = fs.openSync(process.argv[1], 'r+'); process.stdout.write('READY\\n'); setInterval(() => {}, 1000); void fd;",
+        lockFile,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    spawnedPidsToClean.push(holder.pid!);
+    await new Promise<void>((resolve, reject) => {
+      holder.once("error", reject);
+      holder.stdout!.on("data", (chunk: Buffer) => {
+        if (chunk.toString("utf8").includes("READY")) resolve();
+      });
+    });
+
+    const savedPath = process.env.PATH;
+    try {
+      process.env.PATH = "/usr/bin:/bin";
+      const owners = await defaultFindProfileOwnerPids(lockedProf, [holder.pid!, 999999]);
+      expect(owners).toEqual([holder.pid!]);
+
+      const unheldOwners = await defaultFindProfileOwnerPids(lockedProf, [process.pid]);
+      expect(unheldOwners).toEqual([]);
+    } finally {
+      process.env.PATH = savedPath;
+      holder.kill("SIGTERM");
+    }
+  });
+
+  it("fails closed without quitting, launching, or touching prefs.js when lsof is missing or errors (with and without --firefox-profile)", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "bp-ff-failclosed-lsof-"));
+    const binDir = await mkdtemp(join(tmpdir(), "bp-ff-bad-lsof-"));
+    tempDirs.push(rootDir, binDir);
+
+    const prof = join(rootDir, "Profiles", "aaaa.default-release");
+    await mkdir(prof, { recursive: true });
+    await writeFile(
+      join(rootDir, "profiles.ini"),
+      ["[Profile0]", "Name=default-release", "IsRelative=1", "Path=Profiles/aaaa.default-release", "Default=1"].join("\n"),
+    );
+    await writeFile(join(prof, ".parentlock"), "");
+    await writeFile(join(prof, "sessionstore.jsonlz4"), "live-session-data");
+    const initialPrefs = 'user_pref("browser.startup.page", 1);\n';
+    await writeFile(join(prof, "prefs.js"), initialPrefs, "utf8");
+
+    const missingLsof = join(binDir, "missing-lsof");
+    const errorExit2Lsof = join(binDir, "error-exit2-lsof");
+    await writeFile(errorExit2Lsof, "#!/bin/sh\nexit 2\n");
+    await chmod(errorExit2Lsof, 0o755);
+
+    const errorStderrLsof = join(binDir, "error-stderr-lsof");
+    await writeFile(errorStderrLsof, "#!/bin/sh\necho 'lsof: fatal error' >&2\nexit 1\n");
+    await chmod(errorStderrLsof, 0o755);
+
+    const requestGracefulQuit = vi.fn();
+    const startFirefoxBackground = vi.fn();
+
+    for (const badLsof of [missingLsof, errorExit2Lsof, errorStderrLsof]) {
+      // With --firefox-profile:
+      await expect(
+        connectRealFirefox(
+          { sessionName: "fc-prof", profileDir: prof, relaunch: true, startupTimeoutMs: 2000 },
+          undefined,
+          {
+            firefoxProfilesRoot: rootDir,
+            lsofBin: badLsof,
+            findRunningFirefoxPids: async () => [8800],
+            requestGracefulQuit,
+            startFirefoxBackground,
+          },
+        ),
+      ).rejects.toThrow(/Refusing --relaunch[\s\S]*failed to verify (Firefox )?profile lock owner/);
+
+      // Without --firefox-profile:
+      await expect(
+        connectRealFirefox(
+          { sessionName: "fc-auto", relaunch: true, startupTimeoutMs: 2000 },
+          undefined,
+          {
+            firefoxProfilesRoot: rootDir,
+            lsofBin: badLsof,
+            findRunningFirefoxPids: async () => [8800],
+            requestGracefulQuit,
+            startFirefoxBackground,
+          },
+        ),
+      ).rejects.toThrow(/Refusing --relaunch[\s\S]*failed to verify (Firefox )?profile lock owner/);
+    }
+
+    expect(requestGracefulQuit).not.toHaveBeenCalled();
+    expect(startFirefoxBackground).not.toHaveBeenCalled();
+    expect(await readFile(join(prof, "prefs.js"), "utf8")).toBe(initialPrefs);
+  });
+
+  it("fails closed without quitting, launching, or touching prefs.js when Firefox is running with an unknown owner (with and without --firefox-profile)", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "bp-ff-unknown-owner-"));
+    tempDirs.push(rootDir);
+
+    const prof = join(rootDir, "Profiles", "aaaa.default-release");
+    const otherProf = join(rootDir, "Profiles", "bbbb.secondary");
+    await mkdir(prof, { recursive: true });
+    await mkdir(otherProf, { recursive: true });
+    await writeFile(
+      join(rootDir, "profiles.ini"),
+      [
+        "[Profile0]",
+        "Name=default-release",
+        "IsRelative=1",
+        "Path=Profiles/aaaa.default-release",
+        "Default=1",
+        "",
+        "[Profile1]",
+        "Name=secondary",
+        "IsRelative=1",
+        "Path=Profiles/bbbb.secondary",
+      ].join("\n"),
+    );
+    await writeFile(join(prof, ".parentlock"), "");
+    await writeFile(join(prof, "sessionstore.jsonlz4"), "live-session-data");
+    const initialPrefs = 'user_pref("browser.startup.page", 1);\n';
+    await writeFile(join(prof, "prefs.js"), initialPrefs, "utf8");
+
+    const requestGracefulQuit = vi.fn();
+    const startFirefoxBackground = vi.fn();
+
+    // 1. With --firefox-profile while Firefox (8800) is running with an unknown profile owner:
+    await expect(
+      connectRealFirefox(
+        { sessionName: "unknown-with-prof", profileDir: prof, relaunch: true, startupTimeoutMs: 2000 },
+        undefined,
+        {
+          firefoxProfilesRoot: rootDir,
+          findRunningFirefoxPids: async () => [8800],
+          findProfileOwnerPids: async () => [],
+          requestGracefulQuit,
+          startFirefoxBackground,
+        },
+      ),
+    ).rejects.toThrow(/Refusing --relaunch for profile[\s\S]*unknown profile owner/);
+
+    // Also refuses if one Firefox PID owns otherProf (8801) while a second Firefox PID (8800) still has an unknown owner:
+    await expect(
+      connectRealFirefox(
+        { sessionName: "unknown-partial-prof", profileDir: prof, relaunch: true, startupTimeoutMs: 2000 },
+        undefined,
+        {
+          firefoxProfilesRoot: rootDir,
+          findRunningFirefoxPids: async () => [8800, 8801],
+          findProfileOwnerPids: async (dir) => (dir === otherProf ? [8801] : []),
+          requestGracefulQuit,
+          startFirefoxBackground,
+        },
+      ),
+    ).rejects.toThrow(/Refusing --relaunch for profile[\s\S]*pids: 8800[\s\S]*unknown profile owner/);
+
+    // 2. Without --firefox-profile while Firefox (8800) is running with an unknown profile owner:
+    await expect(
+      connectRealFirefox(
+        { sessionName: "unknown-no-prof", relaunch: true, startupTimeoutMs: 2000 },
+        undefined,
+        {
+          firefoxProfilesRoot: rootDir,
+          findRunningFirefoxPids: async () => [8800],
+          findProfileOwnerPids: async () => [],
+          requestGracefulQuit,
+          startFirefoxBackground,
+        },
+      ),
+    ).rejects.toThrow(/Refusing --relaunch because running Firefox \(pid 8800\) could not be uniquely matched[\s\S]*unknown/);
+
+    // 3. Process inspection error also fails closed without touching prefs.js:
+    await expect(
+      connectRealFirefox(
+        { sessionName: "ps-error", profileDir: prof, relaunch: true, startupTimeoutMs: 2000 },
+        undefined,
+        {
+          firefoxProfilesRoot: rootDir,
+          findRunningFirefoxPids: async () => {
+            throw new Error("ps spawn failed");
+          },
+          requestGracefulQuit,
+          startFirefoxBackground,
+        },
+      ),
+    ).rejects.toThrow(/Refusing --relaunch: failed to inspect running Firefox processes/);
+
+    expect(requestGracefulQuit).not.toHaveBeenCalled();
+    expect(startFirefoxBackground).not.toHaveBeenCalled();
+    expect(await readFile(join(prof, "prefs.js"), "utf8")).toBe(initialPrefs);
+  });
+
+  it("fails closed when a non-matching Firefox binary holds the profile lock (.parentlock or Linux lock symlink), with and without --firefox-profile", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "bp-ff-nonmatching-owner-"));
+    tempDirs.push(rootDir);
+
+    const prof = join(rootDir, "Profiles", "aaaa.default-release");
+    await mkdir(prof, { recursive: true });
+    await writeFile(
+      join(rootDir, "profiles.ini"),
+      ["[Profile0]", "Name=default-release", "IsRelative=1", "Path=Profiles/aaaa.default-release", "Default=1"].join("\n"),
+    );
+    const lockFile = join(prof, ".parentlock");
+    await writeFile(lockFile, "");
+    await writeFile(join(prof, "sessionstore.jsonlz4"), "live-nightly-session");
+    const initialPrefs = 'user_pref("browser.startup.page", 1);\n';
+    await writeFile(join(prof, "prefs.js"), initialPrefs, "utf8");
+    const staleEndpoint = JSON.stringify({ ws_host: "127.0.0.1", ws_port: 1 });
+    await writeFile(join(prof, "WebDriverBiDiServer.json"), staleEndpoint, "utf8");
+
+    // Simulate Firefox Nightly / Developer Edition holding .parentlock while configured --firefox-app finds []
+    const holder = spawn(
+      process.execPath,
+      [
+        "-e",
+        "const fs = require('node:fs'); const fd = fs.openSync(process.argv[1], 'r+'); process.stdout.write('READY\\n'); setInterval(() => {}, 1000); void fd;",
+        lockFile,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    spawnedPidsToClean.push(holder.pid!);
+    await new Promise<void>((resolve, reject) => {
+      holder.once("error", reject);
+      holder.stdout!.on("data", (chunk: Buffer) => {
+        if (chunk.toString("utf8").includes("READY")) resolve();
+      });
+    });
+
+    const requestGracefulQuit = vi.fn();
+    const startFirefoxBackground = vi.fn();
+
+    try {
+      // 1. Explicit --firefox-profile when configured Firefox PID discovery returns []
+      await expect(
+        connectRealFirefox(
+          { sessionName: "nightly-prof", profileDir: prof, relaunch: true, startupTimeoutMs: 2000 },
+          undefined,
+          {
+            firefoxProfilesRoot: rootDir,
+            findRunningFirefoxPids: async () => [],
+            requestGracefulQuit,
+            startFirefoxBackground,
+          },
+        ),
+      ).rejects.toThrow(new RegExp(`Refusing --relaunch for profile[\\s\\S]*\\b${holder.pid}\\b[\\s\\S]*not matching`));
+
+      // 2. Auto-detect (without --firefox-profile) when configured Firefox PID discovery returns []
+      await expect(
+        connectRealFirefox(
+          { sessionName: "nightly-auto", relaunch: true, startupTimeoutMs: 2000 },
+          undefined,
+          {
+            firefoxProfilesRoot: rootDir,
+            findRunningFirefoxPids: async () => [],
+            requestGracefulQuit,
+            startFirefoxBackground,
+          },
+        ),
+      ).rejects.toThrow(new RegExp(`Refusing --relaunch: profile[\\s\\S]*\\b${holder.pid}\\b[\\s\\S]*not matching`));
+
+      // 3. Linux `lock` symlink (`127.0.1.1:+<pid>`) when .parentlock is absent and configured PID list is []
+      const linuxRoot = await mkdtemp(join(tmpdir(), "bp-ff-linux-lock-"));
+      tempDirs.push(linuxRoot);
+      const linuxProf = join(linuxRoot, "Profiles", "cccc.linux-default");
+      await mkdir(linuxProf, { recursive: true });
+      await writeFile(
+        join(linuxRoot, "profiles.ini"),
+        ["[Profile0]", "Name=linux", "IsRelative=1", "Path=Profiles/cccc.linux-default", "Default=1"].join("\n"),
+      );
+      await symlink(`127.0.1.1:+${holder.pid}`, join(linuxProf, "lock"));
+      await writeFile(join(linuxProf, "sessionstore.jsonlz4"), "linux-session");
+      await writeFile(join(linuxProf, "prefs.js"), initialPrefs, "utf8");
+
+      await expect(
+        connectRealFirefox(
+          { sessionName: "linux-prof", profileDir: linuxProf, relaunch: true, startupTimeoutMs: 2000 },
+          undefined,
+          {
+            firefoxProfilesRoot: linuxRoot,
+            findRunningFirefoxPids: async () => [],
+            requestGracefulQuit,
+            startFirefoxBackground,
+          },
+        ),
+      ).rejects.toThrow(new RegExp(`Refusing --relaunch for profile[\\s\\S]*\\b${holder.pid}\\b[\\s\\S]*not matching`));
+
+      await expect(
+        connectRealFirefox(
+          { sessionName: "linux-auto", relaunch: true, startupTimeoutMs: 2000 },
+          undefined,
+          {
+            firefoxProfilesRoot: linuxRoot,
+            findRunningFirefoxPids: async () => [],
+            requestGracefulQuit,
+            startFirefoxBackground,
+          },
+        ),
+      ).rejects.toThrow(new RegExp(`Refusing --relaunch: profile[\\s\\S]*\\b${holder.pid}\\b[\\s\\S]*not matching`));
+
+      expect(await readFile(join(linuxProf, "prefs.js"), "utf8")).toBe(initialPrefs);
+    } finally {
+      holder.kill("SIGTERM");
+    }
+
+    expect(requestGracefulQuit).not.toHaveBeenCalled();
+    expect(startFirefoxBackground).not.toHaveBeenCalled();
+    expect(await readFile(join(prof, "prefs.js"), "utf8")).toBe(initialPrefs);
+    expect(await readFile(join(prof, "WebDriverBiDiServer.json"), "utf8")).toBe(staleEndpoint);
   });
 
   it("pins new-tab navigation to newCtx even if a concurrent tabs switch mutates activeContext", async () => {
