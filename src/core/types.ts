@@ -73,6 +73,8 @@ export interface RefMap {
     name?: string;
     /** Index for disambiguation when multiple elements have same role+name */
     nth?: number;
+    /** Optional CSS selector that scoped the snapshot producing this ref */
+    scopeSelector?: string;
   };
 }
 

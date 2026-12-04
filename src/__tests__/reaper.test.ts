@@ -121,6 +121,14 @@ describe('orphan filter', () => {
     expect(descendants(procs, 520).map((p) => p.pid)).toEqual([521]);
     expect(descendants(procs, 500).map((p) => p.pid).sort()).toEqual([510, 511]);
   });
+
+  it('explicitly excludes protected real-firefox PIDs from both ledger updates and orphan kills', () => {
+    const lg = ledger.map((e) => ({ ...e, started: e.started.replace(/\s+/g, ' ') }));
+    const excluded = new Set<number>([510, 520]);
+    expect(updateLedger(lg, procs, 500, new Date(), excluded)).toEqual([]);
+    expect(updateLedger([], procs, 500, new Date(), excluded)).toEqual([]);
+    expect(findOrphans(lg, procs, 500, false, excluded)).toEqual([]);
+  });
 });
 
 describe('killTree (real processes)', () => {

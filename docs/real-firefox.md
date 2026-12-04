@@ -9,7 +9,7 @@ Playwright's `firefox` backend speaks Mozilla's custom Juggler protocol and cann
 - **Zero extra runtime dependencies** — keeps the install footprint unchanged.
 - **Strict loopback boundary** — connects only to `ws://127.0.0.1:<port>/session` and rejects `localhost`, `0.0.0.0`, `[::1]`, or remote hosts (including non-`127.0.0.1` entries in `WebDriverBiDiServer.json`).
 - **Non-intrusive tab ownership** — `session create` opens a dedicated background tab (`browsingContext.create` with `background: true`) and records every tab `bp` creates. `browsingContext.activate` is never called, so focus is never stolen from the user.
-- **No OS input or Accessibility permissions** — pointer, keyboard, and wheel actions go exclusively through WebDriver BiDi `input.performActions`. No `osascript`, `System Events`, or Accessibility grants are used.
+- **No OS input or Accessibility permissions** — pointer, keyboard, and wheel actions go exclusively through WebDriver BiDi `input.performActions`. No `osascript`, `System Events`, or Accessibility grants are used. (Note: Firefox/Gecko ignores compositor `wheel` input on inactive background tabs where `document.hidden === true`; on an inactive background tab `bp scroll` raises an explicit error rather than activating the window or injecting non-BiDi input, and callers can scroll background tabs via `bp eval "window.scrollBy(dx, dy)"`.)
 - **No credential or cookie persistence** — `storage save` and `storage load` are rejected at runtime for `real-firefox`. Browserplex never exports or writes cookies, storage state, or credentials to disk.
 
 ## Attaching to Firefox
@@ -24,7 +24,7 @@ bp session create x-likes --browser real-firefox
 If Firefox is running **without** `--remote-debugging-port`, `bp` refuses to quit or restart Firefox silently and prints instructions offering `--relaunch`:
 
 ```bash
-# Explicitly quit Firefox (SIGTERM so sessionstore saves open tabs) and relaunch inactive in background:
+# Explicitly quit Firefox (native AppKit NSRunningApplication.terminate() on macOS / SIGTERM on Linux so sessionstore saves open tabs) and relaunch inactive in background:
 bp session create x-likes --browser real-firefox --relaunch
 
 # Or start Firefox manually in the background without stealing focus:
@@ -61,7 +61,7 @@ Because Firefox binds `--remote-debugging-port` for the lifetime of the browser 
 - `bp snapshot` (`--interactive`, `--compact`, `--max-depth`, `--selector`; generates `@e1` ARIA refs without mutating the page DOM)
 - `bp eval <script>` (supports async promises and structured BiDi value deserialization)
 - `bp click <selector>`, `bp type <selector> <text> [--submit]`, `bp press <key>`, `bp hover <selector>`, `bp fill` (all via BiDi `input.performActions`)
-- `bp scroll [down|up|left|right] [--amount <px>] [--dx <px>] [--dy <px>] [--selector <sel>]`
+- `bp scroll [down|up|left|right] [--amount <px>] [--dx <px>] [--dy <px>] [--selector <sel>]` (uses BiDi `input.performActions` `wheel` only; requires the target tab to be the active tab in its window, otherwise raises an explicit background-tab error suggesting `bp eval "window.scrollBy(...)"`)
 - `bp wait [selector] [--state attached|detached|visible|hidden]`
 - `bp screenshot [-o <path>] [--full-page]`
 - `bp console [--clear]`, `bp network [--clear]` (scoped strictly to `bp`-owned tabs; user tabs are never recorded)

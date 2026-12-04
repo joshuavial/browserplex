@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,11 +8,14 @@ import { decodeFrame, encodeFrame } from "../core/tauri.js";
 import {
   buildKeyChordActions,
   connectRealFirefox,
+  defaultStartFirefoxBackground,
   deserializeBidiValue,
   discoverBidiWsUrls,
   parseProfilesIni,
+  protectedRealFirefoxPids,
   validateLoopbackWsUrl,
 } from "../core/real-firefox.js";
+import { findOrphans, listProcesses, updateLedger } from "../core/reaper.js";
 import { sessionManager } from "../core/sessions.js";
 import * as actions from "../core/actions.js";
 
@@ -30,6 +33,8 @@ interface RecordedBidiCommand {
  */
 async function startFakeBidiServer(options?: {
   initialTabs?: Array<{ context: string; url: string }>;
+  docHidden?: boolean;
+  delayCreateTabNumber?: number;
   onCommand?: (cmd: RecordedBidiCommand) => Record<string, unknown> | undefined;
 }) {
   const recorded: RecordedBidiCommand[] = [];
@@ -41,6 +46,13 @@ async function startFakeBidiServer(options?: {
   let scrollY = 0;
   let inputValue = "existing";
   let clickedCount = 0;
+  const docHidden = options?.docHidden ?? false;
+
+  let releaseDelayedCreate: (() => void) | undefined;
+  let delayedCreateArrivedResolve: (() => void) | undefined;
+  const delayedCreateArrived = new Promise<void>((r) => {
+    delayedCreateArrivedResolve = r;
+  });
 
   const broadcast = (payload: Record<string, unknown>) => {
     const frame = encodeFrame(JSON.stringify(payload));
@@ -94,12 +106,17 @@ async function startFakeBidiServer(options?: {
           }
 
           const reply = (result: Record<string, unknown>) => {
-            conn.write(encodeFrame(JSON.stringify({ type: "success", id: cmd.id, result })));
+            if (!conn.destroyed) {
+              conn.write(encodeFrame(JSON.stringify({ type: "success", id: cmd.id, result })));
+            }
           };
 
           switch (cmd.method) {
             case "session.new":
-              reply({ sessionId: "fake-bidi-session-1", capabilities: { browserName: "firefox" } });
+              reply({
+                sessionId: "fake-bidi-session-1",
+                capabilities: { browserName: "firefox", "moz:processID": 99991 },
+              });
               break;
             case "session.subscribe":
               reply({ subscription: "sub-1" });
@@ -108,9 +125,18 @@ async function startFakeBidiServer(options?: {
               reply({});
               break;
             case "browsingContext.create": {
-              const ctx = `bp-tab-${tabSeq++}`;
-              tabs.push({ context: ctx, url: "about:blank", background: Boolean(cmd.params.background) });
-              reply({ context: ctx });
+              const num = tabSeq++;
+              const ctx = `bp-tab-${num}`;
+              const finishCreate = () => {
+                tabs.push({ context: ctx, url: "about:blank", background: Boolean(cmd.params.background) });
+                reply({ context: ctx });
+              };
+              if (options?.delayCreateTabNumber === num) {
+                releaseDelayedCreate = finishCreate;
+                delayedCreateArrivedResolve?.();
+              } else {
+                finishCreate();
+              }
               break;
             }
             case "browsingContext.getTree": {
@@ -160,16 +186,21 @@ async function startFakeBidiServer(options?: {
                   }
                 } else if (src.type === "key") {
                   const steps = (src.actions as Array<{ type: string; value: string }>) ?? [];
-                  let out = inputValue;
+                  const chars = Array.from(inputValue);
                   for (const s of steps) {
                     if (s.type !== "keyDown") continue;
-                    if (s.value === "\uE003") out = "";
-                    else if (s.value !== "\uE007" && s.value.codePointAt(0)! < 0xe000) out += s.value;
+                    if (s.value === "\uE003") {
+                      chars.pop();
+                    } else if (s.value !== "\uE007" && s.value.codePointAt(0)! < 0xe000) {
+                      chars.push(s.value);
+                    }
                   }
-                  inputValue = out;
+                  inputValue = chars.join("");
                 } else if (src.type === "wheel") {
-                  const steps = (src.actions as Array<{ deltaY?: number }>) ?? [];
-                  for (const s of steps) scrollY += s.deltaY ?? 0;
+                  if (!docHidden) {
+                    const steps = (src.actions as Array<{ deltaY?: number }>) ?? [];
+                    for (const s of steps) scrollY += s.deltaY ?? 0;
+                  }
                 }
               }
               reply({});
@@ -239,13 +270,11 @@ async function startFakeBidiServer(options?: {
                       ["status", { type: "string", value: "ok" }],
                       ["x", { type: "number", value: 120 }],
                       ["y", { type: "number", value: 240 }],
-                      ["valueLength", { type: "number", value: inputValue.length }],
+                      ["valueLength", { type: "number", value: Array.from(inputValue).length }],
                       ["tagName", { type: "string", value: "input" }],
                     ],
                   },
                 });
-              } else if (fn.includes("element.select()")) {
-                reply({ type: "success", result: { type: "boolean", value: inputValue.length > 0 } });
               } else if (fn.includes("w: Math.max(100")) {
                 reply({
                   type: "success",
@@ -254,12 +283,10 @@ async function startFakeBidiServer(options?: {
                     value: [
                       ["w", { type: "number", value: 1024 }],
                       ["h", { type: "number", value: 768 }],
-                      ["sx", { type: "number", value: 0 }],
-                      ["sy", { type: "number", value: scrollY }],
                     ],
                   },
                 });
-              } else if (fn.includes("sx:") && fn.includes("sy:")) {
+              } else if (fn.includes("docHidden:")) {
                 reply({
                   type: "success",
                   result: {
@@ -267,6 +294,7 @@ async function startFakeBidiServer(options?: {
                     value: [
                       ["sx", { type: "number", value: 0 }],
                       ["sy", { type: "number", value: scrollY }],
+                      ["docHidden", { type: "boolean", value: docHidden }],
                     ],
                   },
                 });
@@ -315,6 +343,8 @@ async function startFakeBidiServer(options?: {
     recorded,
     tabs,
     broadcast,
+    delayedCreateArrived,
+    releaseDelayedCreate: () => releaseDelayedCreate?.(),
     async close() {
       for (const s of sockets) s.destroy();
       await new Promise<void>((r) => server.close(() => r()));
@@ -322,18 +352,28 @@ async function startFakeBidiServer(options?: {
   };
 }
 
-describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi mapping)", () => {
+describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi mapping, races, reaper)", () => {
   const tempDirs: string[] = [];
   const fakeServers: Array<{ close: () => Promise<void> }> = [];
+  const spawnedPidsToClean: number[] = [];
 
   afterEach(async () => {
     await sessionManager.destroyAll();
     while (fakeServers.length > 0) {
       await fakeServers.pop()!.close();
     }
+    while (spawnedPidsToClean.length > 0) {
+      const pid = spawnedPidsToClean.pop()!;
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        // Already gone
+      }
+    }
     while (tempDirs.length > 0) {
       await rm(tempDirs.pop()!, { recursive: true, force: true });
     }
+    protectedRealFirefoxPids.clear();
   });
 
   it("enforces 127.0.0.1-only WebSocket URLs", () => {
@@ -358,7 +398,7 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
       join(root, "profiles.ini"),
       ["[Profile0]", "Name=default", "IsRelative=1", "Path=Profiles/aaaa.default", "", "[Profile1]", "Name=release", "IsRelative=1", "Path=Profiles/bbbb.default-release"].join("\n"),
     );
-    expect(parseProfilesIni(await (await import("node:fs/promises")).readFile(join(root, "profiles.ini"), "utf8"), root)).toEqual([
+    expect(parseProfilesIni(await readFile(join(root, "profiles.ini"), "utf8"), root)).toEqual([
       profA,
       profB,
     ]);
@@ -368,12 +408,10 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     await writeFile(join(profB, ".parentlock"), "");
 
     const urls = await discoverBidiWsUrls({}, root);
-    // Locked profile comes first, followed by unlocked profile, then default 9222 fallback
     expect(urls[0]).toBe("ws://127.0.0.1:52222/session");
     expect(urls[1]).toBe("ws://127.0.0.1:51111/session");
     expect(urls).toContain("ws://127.0.0.1:9222/session");
 
-    // Non-loopback ws_host in WebDriverBiDiServer.json is explicitly refused
     await writeFile(join(profB, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "0.0.0.0", ws_port: 52222 }));
     await expect(discoverBidiWsUrls({ profileDir: profB }, root)).rejects.toThrow(/Refusing non-loopback/);
   });
@@ -381,7 +419,7 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
   it("never relaunches Firefox without explicit --relaunch and gives a clear relaunch hint", async () => {
     const emptyProfile = await mkdtemp(join(tmpdir(), "bp-ff-nop-"));
     tempDirs.push(emptyProfile);
-    const terminatePid = vi.fn();
+    const requestGracefulQuit = vi.fn();
     const startFirefoxBackground = vi.fn();
 
     await expect(
@@ -390,22 +428,22 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
         undefined,
         {
           findRunningFirefoxPids: async () => [42424],
-          terminatePid,
+          requestGracefulQuit,
           startFirefoxBackground,
         },
       ),
     ).rejects.toThrow(/Firefox is running without WebDriver BiDi enabled[\s\S]*--relaunch/);
 
-    expect(terminatePid).not.toHaveBeenCalled();
+    expect(requestGracefulQuit).not.toHaveBeenCalled();
     expect(startFirefoxBackground).not.toHaveBeenCalled();
   });
 
-  it("quits cleanly with SIGTERM and restarts in background when --relaunch is explicitly set", async () => {
+  it("requests native graceful quit and restarts in background when --relaunch is explicitly set", async () => {
     const prof = await mkdtemp(join(tmpdir(), "bp-ff-relaunch-"));
     tempDirs.push(prof);
 
     let alive = true;
-    const terminatePid = vi.fn(() => {
+    const requestGracefulQuit = vi.fn(async () => {
       alive = false;
     });
     let srv: Awaited<ReturnType<typeof startFakeBidiServer>> | undefined;
@@ -420,19 +458,89 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
       undefined,
       {
         findRunningFirefoxPids: async () => [51515],
-        terminatePid,
+        requestGracefulQuit,
         isPidAlive: () => alive,
         startFirefoxBackground,
       },
     );
 
-    expect(terminatePid).toHaveBeenCalledWith(51515);
+    expect(requestGracefulQuit).toHaveBeenCalledWith(51515);
     expect(startFirefoxBackground).toHaveBeenCalledTimes(1);
     expect(session.sessionId).toBe("fake-bidi-session-1");
+    expect(protectedRealFirefoxPids.has(99991)).toBe(true);
     await session.close();
   });
 
-  it("maps bp actions onto BiDi, uses input.performActions, isolates tab ownership, and forbids storage save/load", async () => {
+  it("double-forks binary launches so relaunched Firefox is never owned or reaped by the daemon reaper", async () => {
+    const binDir = await mkdtemp(join(tmpdir(), "bp-ff-bin-"));
+    tempDirs.push(binDir);
+    const pidFile = join(binDir, "launched.pid");
+    const fakeFirefoxBin = join(binDir, "fake-firefox");
+    await writeFile(
+      fakeFirefoxBin,
+      `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\nexec sleep 60\n`,
+    );
+    await chmod(fakeFirefoxBin, 0o755);
+
+    await defaultStartFirefoxBackground(fakeFirefoxBin, 9222);
+
+    let launchedPid = 0;
+    for (let i = 0; i < 40; i++) {
+      try {
+        launchedPid = Number((await readFile(pidFile, "utf8")).trim());
+        if (launchedPid > 0) break;
+      } catch {
+        // Wait for script to write pid
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(launchedPid).toBeGreaterThan(0);
+    spawnedPidsToClean.push(launchedPid);
+
+    // Simulate a periodic reaper pass while session is open AND after session destruction
+    const procs = await listProcesses();
+    const launchedProc = procs.find((p) => p.pid === launchedPid);
+    expect(launchedProc).toBeDefined();
+    expect(launchedProc!.ppid).not.toBe(process.pid);
+
+    const ledgerDuring = updateLedger([], procs, process.pid, new Date(), protectedRealFirefoxPids);
+    expect(ledgerDuring.map((e) => e.pid)).not.toContain(launchedPid);
+    const orphansAfterDestroy = findOrphans(ledgerDuring, procs, process.pid, false, protectedRealFirefoxPids);
+    expect(orphansAfterDestroy.map((p) => p.pid)).not.toContain(launchedPid);
+  });
+
+  it("drains concurrent in-flight browsingContext.create during close() so no bp tab escapes cleanup", async () => {
+    const srv = await startFakeBidiServer({
+      initialTabs: [{ context: "jv-tab-1", url: "https://x.com/home" }],
+      delayCreateTabNumber: 2,
+    });
+    fakeServers.push(srv);
+
+    await actions.sessionCreate({ name: "rf-race", type: "real-firefox", wsUrl: srv.wsUrl });
+
+    // Start creating a second tab whose browsingContext.create reply is held by the server
+    const newTabPromise = actions.browserTabs({ session: "rf-race", action: "new", url: "https://x.com/likes" });
+    await srv.delayedCreateArrived;
+
+    // Destroy the session while browsingContext.create for bp-tab-2 is still in flight
+    const destroyPromise = actions.sessionDestroy({ name: "rf-race" });
+    await new Promise((r) => setTimeout(r, 30));
+    srv.releaseDelayedCreate();
+
+    await expect(newTabPromise).rejects.toThrow(/closing|closed/i);
+    await destroyPromise;
+
+    // Both bp-tab-1 and bp-tab-2 were closed; only jv-tab-1 remains, and session.end came AFTER both closes!
+    expect(srv.tabs.map((t) => t.context)).toEqual(["jv-tab-1"]);
+    const closeIndices = srv.recorded
+      .map((c, idx) => ({ c, idx }))
+      .filter(({ c }) => c.method === "browsingContext.close");
+    const endIdx = srv.recorded.findIndex((c) => c.method === "session.end");
+    expect(closeIndices.map(({ c }) => c.params.context)).toEqual(["bp-tab-1", "bp-tab-2"]);
+    expect(endIdx).toBeGreaterThan(closeIndices[1].idx);
+  });
+
+  it("maps bp actions onto BiDi purely via input.performActions, isolates tab ownership, and forbids storage save/load", async () => {
     const srv = await startFakeBidiServer({
       initialTabs: [
         { context: "jv-tab-mail", url: "https://mail.google.com/" },
@@ -448,16 +556,14 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     });
     expect(createRes.text).toContain("Created real-firefox session 'rf'");
 
-    // Verify dedicated tab opened with background: true (never steals focus)
     const createCmd = srv.recorded.find((c) => c.method === "browsingContext.create");
     expect(createCmd?.params).toEqual({ type: "tab", background: true });
     expect(srv.recorded.some((c) => c.method === "browsingContext.activate")).toBe(false);
 
-    // Navigate, snapshot with refs, text, click via @e2, type+submit via @e3, scroll, press, screenshot
     await actions.browserNavigate({ session: "rf", url: "https://x.com/jv/likes" });
     const snap = await actions.browserSnapshot({ session: "rf" });
-    expect(snap.text).toContain('[ref=e2]');
-    expect(snap.text).toContain('[ref=e3]');
+    expect(snap.text).toContain("[ref=e2]");
+    expect(snap.text).toContain("[ref=e3]");
 
     const txt = await actions.browserText({ session: "rf" });
     expect(txt.text).toBe("Visible page body text");
@@ -468,9 +574,16 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     const scrollRes = await actions.browserScroll({ session: "rf", direction: "down", amount: 450 });
     expect(scrollRes.text).toContain("Scrolled (0, 450) to (0, 450)");
 
+    // Confirm scroll never invokes JS window.scrollBy / element.scrollBy
+    const callFnScripts = srv.recorded
+      .filter((c) => c.method === "script.callFunction")
+      .map((c) => String(c.params.functionDeclaration));
+    expect(callFnScripts.some((s) => s.includes("scrollBy"))).toBe(false);
+    expect(callFnScripts.some((s) => s.includes(".select()"))).toBe(false);
+
     const evalRes = await actions.browserEvaluate({ session: "rf", script: "state()" });
     expect(evalRes.data).toEqual({
-      clicked: 2, // 1 from click(@e2) + 1 focus-click from type(@e3)
+      clicked: 2,
       typed: "bidi-query",
       scrollY: 450,
     });
@@ -481,8 +594,7 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     const shotCmd = srv.recorded.find((c) => c.method === "browsingContext.captureScreenshot");
     expect(shotCmd?.params.origin).toBe("document");
 
-    // Verify console/network events ignore JV's pre-existing tabs and capture only bp-owned tabs
-    const bpCtx = String(createCmd?.params ? srv.tabs.find((t) => t.context.startsWith("bp-tab-"))?.context : "");
+    const bpCtx = String(srv.tabs.find((t) => t.context.startsWith("bp-tab-"))?.context ?? "");
     srv.broadcast({
       type: "event",
       method: "log.entryAdded",
@@ -498,20 +610,17 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     expect(logs.text).toContain("bp-owned-tab-log");
     expect(logs.text).not.toContain("secret-user-tab-log");
 
-    // Tabs: list shows JV's tabs + bp tab; refusing to close JV's tab; new tab opens in background
     const tabList = await actions.browserTabs({ session: "rf", action: "list" });
     expect(tabList.text).toContain("https://mail.google.com/");
     await expect(actions.browserTabs({ session: "rf", action: "close", index: 0 })).rejects.toThrow(
       /Refusing to close tab 0/,
     );
     await actions.browserTabs({ session: "rf", action: "new", url: "https://x.com/explore" });
-    expect(srv.tabs).toHaveLength(4); // 2 user tabs + 2 bp tabs
+    expect(srv.tabs).toHaveLength(4);
 
-    // History back
     const backRes = await actions.browserNavigateBack({ session: "rf" });
     expect(backRes.text).toContain("http://127.0.0.1:8080/prev");
 
-    // Storage save & load must ALWAYS refuse for real-firefox (never store cookies/credentials)
     await expect(actions.storageSave({ session: "rf", domain: "x.com" })).rejects.toThrow(
       /storage_save is not supported for real-firefox/,
     );
@@ -519,7 +628,6 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
       /storage_load is not supported for real-firefox/,
     );
 
-    // Unsupported commands give clear runtime errors
     await expect(actions.browserResize({ session: "rf", width: 800, height: 600 })).rejects.toThrow(
       /browser_resize is not supported for real-firefox sessions/,
     );
@@ -545,10 +653,19 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
       /iframe --frame scoping is not supported for real-firefox sessions/,
     );
 
-    // Destroy session: closes BOTH bp-owned tabs, leaves BOTH of JV's tabs intact, and calls session.end!
     await actions.sessionDestroy({ name: "rf" });
     expect(srv.tabs.map((t) => t.context)).toEqual(["jv-tab-mail", "jv-tab-x"]);
     expect(srv.recorded.some((c) => c.method === "session.end")).toBe(true);
+  });
+
+  it("raises a clear error when BiDi wheel input is ignored on an inactive background tab without calling scrollBy", async () => {
+    const srv = await startFakeBidiServer({ docHidden: true });
+    fakeServers.push(srv);
+
+    await actions.sessionCreate({ name: "rf-bg", type: "real-firefox", wsUrl: srv.wsUrl });
+    await expect(actions.browserScroll({ session: "rf-bg", direction: "down", amount: 500 })).rejects.toThrow(
+      /Firefox tab is in the background[\s\S]*window\.scrollBy/,
+    );
   });
 
   it("deserializes BiDi RemoteValues and builds key chords cleanly", () => {

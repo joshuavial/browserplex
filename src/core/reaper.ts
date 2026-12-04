@@ -102,13 +102,19 @@ export function descendants(procs: ProcInfo[], root: number): ProcInfo[] {
   return out;
 }
 
-/** Keep ledger entries whose exact process (pid + start time) is still alive; add the daemon's current children. */
-export function updateLedger(ledger: LedgerEntry[], procs: ProcInfo[], daemonPid: number, now: Date = new Date()): LedgerEntry[] {
+/** Keep ledger entries whose exact process (pid + start time) is still alive; add the daemon's current children (excluding protected external browsers). */
+export function updateLedger(
+  ledger: LedgerEntry[],
+  procs: ProcInfo[],
+  daemonPid: number,
+  now: Date = new Date(),
+  excludedPids?: ReadonlySet<number>,
+): LedgerEntry[] {
   const live = new Map(procs.map((p) => [p.pid, p]));
-  const kept = ledger.filter((e) => live.get(e.pid)?.started === e.started);
+  const kept = ledger.filter((e) => !excludedPids?.has(e.pid) && live.get(e.pid)?.started === e.started);
   const known = new Set(kept.map((e) => `${e.pid}|${e.started}`));
   for (const p of procs) {
-    if (p.ppid !== daemonPid || known.has(`${p.pid}|${p.started}`)) continue;
+    if (p.ppid !== daemonPid || excludedPids?.has(p.pid) || known.has(`${p.pid}|${p.started}`)) continue;
     kept.push({ pid: p.pid, started: p.started, command: p.command, daemonPid, recordedAt: now.toISOString() });
   }
   return kept;
@@ -125,10 +131,12 @@ export function findOrphans(
   procs: ProcInfo[],
   daemonPid: number,
   daemonBusy: boolean,
+  excludedPids?: ReadonlySet<number>,
 ): ProcInfo[] {
   const live = new Map(procs.map((p) => [p.pid, p]));
   const out: ProcInfo[] = [];
   for (const e of ledger) {
+    if (excludedPids?.has(e.pid)) continue;
     const p = live.get(e.pid);
     if (!p || p.started !== e.started || p.pid === daemonPid) continue;
     // Still parented by the (other, still-running) daemon that launched it: not ours to judge.

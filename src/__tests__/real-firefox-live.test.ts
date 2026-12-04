@@ -1,10 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as actions from "../core/actions.js";
+import { connectRealFirefox, defaultRequestGracefulQuit } from "../core/real-firefox.js";
 import { sessionManager } from "../core/sessions.js";
 
 const RUN_LIVE = process.env.REAL_FIREFOX_TEST === "1";
@@ -15,22 +16,35 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwaway headless profile)", () => {
   let profileDir = "";
+  let relaunchProfileDir = "";
   let outDir = "";
   let firefoxProc: ChildProcess | undefined;
+  let extraProcs: ChildProcess[] = [];
   let server: http.Server | undefined;
   let baseUrl = "";
   let bidiPort = 0;
+  let restoredTabHits = 0;
 
   beforeAll(async () => {
     await access(FIREFOX_BIN);
     profileDir = await mkdtemp(join(tmpdir(), "bp-real-ff-throwaway-"));
+    relaunchProfileDir = await mkdtemp(join(tmpdir(), "bp-real-ff-relaunch-live-"));
     outDir = await mkdtemp(join(tmpdir(), "bp-real-ff-shots-"));
 
     server = http.createServer((req, res) => {
       const url = req.url ?? "/";
       if (url.startsWith("/user-tab")) {
         res.writeHead(200, { "content-type": "text/html" });
-        res.end("<!doctype html><html><head><title>User Private Tab</title></head><body><h1>Do Not Close Me</h1></body></html>");
+        res.end(
+          `<!doctype html><html><head><title>User Private Tab</title></head>` +
+            `<body style="margin:0;height:3000px;"><h1>Do Not Close Me</h1></body></html>`,
+        );
+        return;
+      }
+      if (url.startsWith("/restored-tab")) {
+        restoredTabHits++;
+        res.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" });
+        res.end("<!doctype html><html><head><title>Restored User Session</title></head><body><h1>Restored OK</h1></body></html>");
         return;
       }
       if (url.startsWith("/second")) {
@@ -48,9 +62,20 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
       <p id="summary">Signed-in local test feed on 127.0.0.1.</p>
       <button id="like-btn" style="padding:10px 16px;" onclick="window.__likes = (window.__likes || 0) + 1; document.getElementById('count').textContent = 'Likes: ' + window.__likes;">Like Post</button>
       <div id="count">Likes: 0</div>
+
+      <!-- Outside vs inside duplicate buttons + hidden ancestor controls for scoped snapshot verification -->
+      <button id="outside-del" onclick="document.body.dataset.deletedTarget = 'outside'">Delete</button>
+      <div style="display:none"><button id="hidden-del" onclick="document.body.dataset.deletedTarget = 'hidden'">Delete</button></div>
+      <div aria-hidden="true"><button id="aria-hidden-del" onclick="document.body.dataset.deletedTarget = 'aria-hidden'">Delete</button></div>
+      <section id="scoped-panel" aria-label="Scoped Panel">
+        <div style="display:none"><button onclick="document.body.dataset.deletedTarget = 'scoped-hidden'">Delete</button></div>
+        <button id="inside-del" onclick="document.body.dataset.deletedTarget = 'inside'">Delete</button>
+      </section>
+
       <form id="search-form" onsubmit="event.preventDefault(); document.body.dataset.submittedQuery = document.getElementById('q').value;">
         <input id="q" type="text" placeholder="Filter likes" value="stale-value" />
       </form>
+      <input id="unnamed-inp" type="text" value="old" />
       <a href="/second">Open Second Page</a>
       <div style="margin-top:1800px;" id="bottom-marker">Bottom of feed</div>
     </main>
@@ -69,7 +94,7 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
       { stdio: ["ignore", "pipe", "pipe"] },
     );
 
-    for (let i = 0; i < 150; i++) {
+    for (let i = 0; i < 400; i++) {
       try {
         const raw = await readFile(join(profileDir, "WebDriverBiDiServer.json"), "utf8");
         const parsed = JSON.parse(raw) as { ws_host?: string; ws_port?: number };
@@ -115,24 +140,26 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     });
     await callSetup("session.end", {});
     setupWs.close();
-  }, 45_000);
+  }, 90_000);
 
   afterAll(async () => {
     await sessionManager.destroyAll().catch(() => {});
-    if (firefoxProc && firefoxProc.exitCode === null) {
-      const exited = new Promise<void>((r) => firefoxProc!.once("exit", () => r()));
-      firefoxProc.kill("SIGTERM");
-      await Promise.race([exited, sleep(5_000)]);
+    for (const proc of [firefoxProc, ...extraProcs]) {
+      if (proc && proc.exitCode === null) {
+        const exited = new Promise<void>((r) => proc.once("exit", () => r()));
+        proc.kill("SIGTERM");
+        await Promise.race([exited, sleep(5_000)]);
+      }
     }
     if (server) {
       await new Promise<void>((r) => server!.close(() => r()));
     }
     if (profileDir) await rm(profileDir, { recursive: true, force: true }).catch(() => {});
+    if (relaunchProfileDir) await rm(relaunchProfileDir, { recursive: true, force: true }).catch(() => {});
     if (outDir) await rm(outDir, { recursive: true, force: true }).catch(() => {});
   });
 
   it("attaches to real Firefox over BiDi, drives navigate/text/snapshot/eval/click/type/scroll/screenshot/tabs, and leaves pre-existing tabs intact on destroy", async () => {
-    // Attach via profile discovery (WebDriverBiDiServer.json in the throwaway profile)
     const created = await actions.sessionCreate({
       name: "live-ff",
       type: "real-firefox",
@@ -140,55 +167,78 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     });
     expect(created.text).toContain(`ws://127.0.0.1:${bidiPort}/session`);
 
-    // Navigate bp's background tab to the local test page
     const nav = await actions.browserNavigate({ session: "live-ff", url: `${baseUrl}/` });
     expect(nav.text).toBe(`Navigated to ${baseUrl}/`);
 
-    // Page text extraction
     const fullText = await actions.browserText({ session: "live-ff" });
     expect(fullText.text).toContain("Liked Posts");
     expect(fullText.text).toContain("Signed-in local test feed on 127.0.0.1.");
 
-    // Snapshot with @eN refs
     const snap = await actions.browserSnapshot({ session: "live-ff" });
     expect(snap.text).toContain('heading "Liked Posts"');
     expect(snap.text).toContain('button "Like Post"');
     expect(snap.text).toContain('textbox "Filter likes"');
-
+    // Hidden ancestor buttons are excluded from snapshot
     const s = sessionManager.getOrThrow("live-ff");
+    const deleteRefsFull = Object.entries(s.refMap).filter(([, v]) => v.role === "button" && v.name === "Delete");
+    expect(deleteRefsFull).toHaveLength(2); // #outside-del and #inside-del only (not #hidden-del or #aria-hidden-del)
+
     const likeRefEntry = Object.entries(s.refMap).find(
       ([, v]) => v.role === "button" && v.name === "Like Post",
     );
-    const inputRefEntry = Object.entries(s.refMap).find(
+    const namedInputRefEntry = Object.entries(s.refMap).find(
       ([, v]) => v.role === "textbox" && v.name === "Filter likes",
     );
+    const unnamedInputRefEntry = Object.entries(s.refMap).find(
+      ([, v]) => v.role === "textbox" && !v.name,
+    );
     expect(likeRefEntry).toBeDefined();
-    expect(inputRefEntry).toBeDefined();
+    expect(namedInputRefEntry).toBeDefined();
+    expect(unnamedInputRefEntry).toBeDefined();
 
     // Click via BiDi input.performActions using @ref
     await actions.browserClick({ session: "live-ff", selector: `@${likeRefEntry![0]}` });
     const countText = await actions.browserText({ session: "live-ff", selector: "#count" });
     expect(countText.text).toBe("Likes: 1");
 
-    // Type + submit via BiDi input.performActions (replaces pre-existing "stale-value")
+    // Type into unnamed input via @ref -> must target ONLY #unnamed-inp, NOT the named #q input!
     await actions.browserType({
       session: "live-ff",
-      selector: `@${inputRefEntry![0]}`,
+      selector: `@${unnamedInputRefEntry![0]}`,
+      text: "unnamed-ok",
+      submit: false,
+    });
+    // Type + submit into named input via @ref -> clears pre-existing "stale-value" purely via input.performActions
+    await actions.browserType({
+      session: "live-ff",
+      selector: `@${namedInputRefEntry![0]}`,
       text: "webdriver-bidi",
       submit: true,
     });
-    const evalSubmitted = await actions.browserEvaluate({
+    const evalInputs = await actions.browserEvaluate({
       session: "live-ff",
-      script: "({ value: document.getElementById('q').value, submitted: document.body.dataset.submittedQuery })",
+      script: "({ q: document.getElementById('q').value, unnamed: document.getElementById('unnamed-inp').value, submitted: document.body.dataset.submittedQuery })",
     });
-    expect(evalSubmitted.data).toEqual({
-      value: "webdriver-bidi",
+    expect(evalInputs.data).toEqual({
+      q: "webdriver-bidi",
+      unnamed: "unnamed-ok",
       submitted: "webdriver-bidi",
     });
 
-    // Scroll down
-    const scrolled = await actions.browserScroll({ session: "live-ff", direction: "down", amount: 700 });
-    expect((scrolled.data as { scrollY: number }).scrollY).toBeGreaterThanOrEqual(700);
+    // Scoped snapshot (--selector "#scoped-panel"): @e1 inside #scoped-panel must click #inside-del, NOT #outside-del!
+    const scopedSnap = await actions.browserSnapshot({ session: "live-ff", selector: "#scoped-panel" });
+    expect(scopedSnap.text).toContain('button "Delete" [ref=e2]');
+    await actions.browserClick({ session: "live-ff", selector: "@e2" });
+    const deletedTarget = await actions.browserEvaluate({
+      session: "live-ff",
+      script: "document.body.dataset.deletedTarget",
+    });
+    expect(deletedTarget.data).toBe("inside");
+
+    // On bp's background tab (document.hidden === true), pure BiDi wheel raises an explicit background-tab error
+    await expect(actions.browserScroll({ session: "live-ff", direction: "down", amount: 700 })).rejects.toThrow(
+      /Firefox tab is in the background/,
+    );
 
     // Screenshot (viewport + saved file)
     const shotPath = join(outDir, "live-ff.png");
@@ -200,7 +250,7 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     expect(pngBytes[2]).toBe(0x4e);
     expect(pngBytes[3]).toBe(0x47);
 
-    // Tabs: list shows pre-existing /user-tab + bp's tab; opening a new tab stays in background; user tab cannot be closed
+    // Tabs: list shows pre-existing /user-tab + bp's tab; switching to active tab allows pure BiDi wheel scroll; user tab cannot be closed
     const tabsBefore = await actions.browserTabs({ session: "live-ff", action: "list" });
     expect(tabsBefore.text).toContain(`${baseUrl}/user-tab`);
     const userTabIdx = (tabsBefore.data as Array<{ index: number; owned: boolean }>).find((t) => !t.owned)!.index;
@@ -208,11 +258,17 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
       actions.browserTabs({ session: "live-ff", action: "close", index: userTabIdx }),
     ).rejects.toThrow(/Refusing to close tab/);
 
+    // Switch target to the window's active tab (without activating OS window) and prove pure BiDi input.performActions wheel scrolls it!
+    await actions.browserTabs({ session: "live-ff", action: "switch", index: userTabIdx });
+    const scrolledActive = await actions.browserScroll({ session: "live-ff", direction: "down", amount: 650 });
+    expect((scrolledActive.data as { scrollY: number }).scrollY).toBeGreaterThan(0);
+    // Reset user-tab scroll position to 0 so user tab state is clean
+    await actions.browserScroll({ session: "live-ff", direction: "up", amount: 700 });
+
     await actions.browserTabs({ session: "live-ff", action: "new", url: `${baseUrl}/second` });
     const secondTitle = await actions.browserEvaluate({ session: "live-ff", script: "document.title" });
     expect(secondTitle.data).toBe("Second Local Page");
 
-    // Storage save is strictly refused
     await expect(actions.storageSave({ session: "live-ff", domain: "127.0.0.1" })).rejects.toThrow(
       /not supported for real-firefox/,
     );
@@ -220,7 +276,6 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     // Destroy bp session -> ends BiDi session and closes ONLY bp's 2 tabs, leaving /user-tab open!
     await actions.sessionDestroy({ name: "live-ff" });
 
-    // Reconnect briefly with raw BiDi to verify Firefox is still running and ONLY /user-tab remains!
     const verifyWs = new WebSocket(`ws://127.0.0.1:${bidiPort}/session`);
     await new Promise<void>((res, rej) => {
       verifyWs.addEventListener("open", () => res(), { once: true });
@@ -243,5 +298,83 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     verifyWs.close();
 
     expect(remainingUrls).toEqual([`${baseUrl}/user-tab`]);
-  }, 45_000);
+  }, 60_000);
+
+  it("gracefully quits running throwaway Firefox on --relaunch (sessionstore-final-state-write-complete) and restores tabs", async () => {
+    await writeFile(
+      join(relaunchProfileDir, "user.js"),
+      [
+        'user_pref("browser.startup.page", 3);',
+        'user_pref("browser.shell.checkDefaultBrowser", false);',
+        'user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);',
+        'user_pref("browser.startup.homepage_override.mstone", "ignore");',
+        'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);',
+      ].join("\n") + "\n",
+    );
+
+    // 1. Start throwaway Firefox WITHOUT --remote-debugging-port at /restored-tab
+    const noBidiProc = spawn(
+      FIREFOX_BIN,
+      ["-profile", relaunchProfileDir, "-no-remote", "-headless", `${baseUrl}/restored-tab`],
+      { stdio: "ignore" },
+    );
+    extraProcs.push(noBidiProc);
+    const noBidiExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) =>
+      noBidiProc.once("exit", (code, signal) => r({ code, signal })),
+    );
+
+    for (let i = 0; i < 300 && restoredTabHits < 1; i++) {
+      await sleep(100);
+    }
+    expect(restoredTabHits).toBeGreaterThanOrEqual(1);
+    // Allow sessionstore's 2s debounce to flush initial tab state
+    await sleep(2500);
+    expect(noBidiProc.exitCode).toBeNull();
+
+    let checkpointsAtQuit: Record<string, boolean> = {};
+
+    // 2. Call connectRealFirefox with relaunch: true using the REAL defaultRequestGracefulQuit
+    const session = await connectRealFirefox(
+      {
+        sessionName: "relaunch-live",
+        profileDir: relaunchProfileDir,
+        firefoxApp: FIREFOX_BIN,
+        relaunch: true,
+        startupTimeoutMs: 30_000,
+      },
+      undefined,
+      {
+        findRunningFirefoxPids: async () => (noBidiProc.exitCode === null && noBidiProc.pid ? [noBidiProc.pid] : []),
+        requestGracefulQuit: defaultRequestGracefulQuit,
+        startFirefoxBackground: async (app, _port, prof) => {
+          checkpointsAtQuit = JSON.parse(
+            await readFile(join(prof!, "sessionCheckpoints.json"), "utf8"),
+          ) as Record<string, boolean>;
+          const relaunched = spawn(
+            app,
+            ["-profile", prof!, "-no-remote", "--remote-debugging-port", "0", "-headless"],
+            { stdio: "ignore" },
+          );
+          extraProcs.push(relaunched);
+        },
+      },
+    );
+
+    // Verify noBidiProc exited cleanly (code 0, no signal) and wrote clean sessionstore checkpoints
+    expect(await noBidiExit).toEqual({ code: 0, signal: null });
+    expect(checkpointsAtQuit["quit-application"]).toBe(true);
+    expect(checkpointsAtQuit["sessionstore-final-state-write-complete"]).toBe(true);
+
+    // Poll tabs briefly to confirm Firefox restored /restored-tab alongside bp's new background tab
+    let tabUrls: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      const list = await session.tabs({ action: "list" });
+      tabUrls = (list.data ?? []).map((t) => t.url);
+      if (tabUrls.includes(`${baseUrl}/restored-tab`)) break;
+      await sleep(200);
+    }
+    expect(tabUrls).toContain(`${baseUrl}/restored-tab`);
+
+    await session.close();
+  }, 180_000);
 });

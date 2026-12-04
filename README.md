@@ -191,20 +191,20 @@ See [`docs/tauri.md`](docs/tauri.md) for the full command set and caveats. In br
 bp session create x-likes --browser real-firefox
 
 # If Firefox is running without the port, bp refuses to restart it unless --relaunch is passed
-# (--relaunch sends SIGTERM so Firefox saves/restores your tabs, then relaunches inactive via open -g):
+# (--relaunch requests a native graceful Cocoa quit so Firefox saves/restores your tabs, then relaunches inactive via open -g):
 bp session create x-likes --browser real-firefox --relaunch
 
 bp navigate https://x.com/handle/likes -s x-likes
 bp snapshot -s x-likes --interactive
 bp text -s x-likes
-bp scroll down --amount 800 -s x-likes
+bp eval "window.scrollBy(0, 800)" -s x-likes
 bp session destroy x-likes
 ```
 
 Safety, focus, and lifecycle guarantees (see [`docs/real-firefox.md`](docs/real-firefox.md) for full details):
 
 - **Loopback only (`127.0.0.1`)**: connects exclusively to `ws://127.0.0.1:<port>/session` (discovered from `<profile>/WebDriverBiDiServer.json` or `--remote-debugging-port <port>`, fallback `9222`).
-- **Never steals focus**: opens a dedicated background tab (`browsingContext.create` with `background: true`) and never activates windows. All input uses BiDi `input.performActions` only (never `osascript`, `System Events`, or macOS Accessibility).
+- **Never steals focus**: opens a dedicated background tab (`browsingContext.create` with `background: true`) and never activates windows. All input uses BiDi `input.performActions` only (never `osascript`, `System Events`, or macOS Accessibility). Note: Gecko ignores compositor `wheel` actions on inactive background tabs (`document.hidden === true`), so `bp scroll` works on the window's active tab and raises a clear error on inactive background tabs directing callers to `bp eval "window.scrollBy(dx, dy)"`.
 - **Leaves your tabs alone**: `bp session destroy` ends the BiDi session (`session.end`) and closes **only** the tabs `bp` opened; pre-existing tabs and Firefox itself stay open. `bp tabs close` likewise refuses to close user tabs.
 - **Disabling the remote port**: quit Firefox (`Cmd+Q`) and launch it normally without `--remote-debugging-port`.
 - **Never stores credentials or cookies**: `storage save` and `storage load` are disabled for `real-firefox` and fail with an explicit error.
