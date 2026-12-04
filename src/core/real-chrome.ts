@@ -125,6 +125,13 @@ const OWNED_TAB_POPUP_GUARD_SCRIPT = `(() => {
           if ((tag === "A" || tag === "AREA") && !isSameTabTarget(node.getAttribute("target"))) {
             node.setAttribute("target", "_self");
           }
+          // Submit controls: click is composed, so this also covers forms inside shadow roots,
+          // whose submit event never reaches the window listener below.
+          const form = node.form;
+          if ((tag === "BUTTON" || tag === "INPUT") && form && typeof form.getAttribute === "function") {
+            if (!isSameTabTarget(form.getAttribute("target"))) form.setAttribute("target", "_self");
+            if (!isSameTabTarget(node.getAttribute("formtarget"))) node.setAttribute("formtarget", "_self");
+          }
         }
       }
     },
@@ -161,16 +168,23 @@ const OWNED_TAB_POPUP_GUARD_SCRIPT = `(() => {
     true,
   );
 
-  // Native form.submit() fires no submit event, so coerce its target here too.
+  // Native form.submit() fires no submit event, and requestSubmit() inside a shadow root never
+  // reaches the window listener, so coerce targets on both methods too.
   try {
-    const nativeSubmit = HTMLFormElement.prototype.submit;
-    HTMLFormElement.prototype.submit = function () {
-      coerceBaseTargets();
-      if (!isSameTabTarget(this.getAttribute("target"))) {
-        this.setAttribute("target", "_self");
-      }
-      return nativeSubmit.call(this);
-    };
+    for (const method of ["submit", "requestSubmit"]) {
+      const native = HTMLFormElement.prototype[method];
+      HTMLFormElement.prototype[method] = function (...args) {
+        coerceBaseTargets();
+        if (!isSameTabTarget(this.getAttribute("target"))) {
+          this.setAttribute("target", "_self");
+        }
+        const submitter = args[0];
+        if (submitter && typeof submitter.getAttribute === "function" && !isSameTabTarget(submitter.getAttribute("formtarget"))) {
+          submitter.setAttribute("formtarget", "_self");
+        }
+        return native.apply(this, args);
+      };
+    }
   } catch {}
 })();`;
 

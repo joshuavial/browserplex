@@ -150,6 +150,11 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
       <a id="blank-link" href="/second" target="_blank">Open Target Blank</a>
       <form id="report" target="_blank" action="/second" method="get"></form>
       <button id="report-btn" type="button" onclick="document.getElementById('report').submit()">Report</button>
+      <div id="shadow-host"></div>
+      <script>
+        document.getElementById("shadow-host").attachShadow({ mode: "open" }).innerHTML =
+          '<form target="_blank" action="/second" method="get"><button id="shadow-submit">Shadow Report</button></form>';
+      </script>
       <div style="margin-top:1800px;" id="bottom-marker">Bottom of feed</div>
     </main>
     <script>console.log("BP_FEED_READY");</script>
@@ -348,6 +353,14 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     await actions.browserWaitFor({ session: "live-chrome", selector: "#bottom-marker", state: "detached" });
     const afterFormSubmitTitle = await actions.browserEvaluate({ session: "live-chrome", script: "document.title" });
     expect(afterFormSubmitTitle.data).toBe("Second Chrome Tab");
+    expect((await queryChromeTargets(cdpWsUrl)).filter((t) => t.type === "page")).toHaveLength(2);
+    await actions.browserNavigate({ session: "live-chrome", url: feedUrl });
+
+    // A native submit button inside a shadow root: its submit event never reaches window.
+    await actions.browserClick({ session: "live-chrome", selector: "#shadow-submit" });
+    await actions.browserWaitFor({ session: "live-chrome", selector: "#bottom-marker", state: "detached" });
+    const afterShadowSubmitTitle = await actions.browserEvaluate({ session: "live-chrome", script: "document.title" });
+    expect(afterShadowSubmitTitle.data).toBe("Second Chrome Tab");
     expect((await queryChromeTargets(cdpWsUrl)).filter((t) => t.type === "page")).toHaveLength(2);
     await actions.browserNavigate({ session: "live-chrome", url: feedUrl });
 
