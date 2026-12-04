@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { constants as fsConstants, promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseRef } from "./snapshot.js";
@@ -41,6 +41,8 @@ export interface RealFirefoxLaunchOptions {
 export interface RealFirefoxDeps {
   /** Override Firefox root directory containing profiles.ini (for tests). */
   firefoxProfilesRoot?: string;
+  /** Override `lsof` binary path used by `defaultFindProfileOwnerPids` (for tests). */
+  lsofBin?: string;
   /** Return PIDs of running user Firefox main processes (no args/env read). */
   findRunningFirefoxPids?: (firefoxApp: string) => Promise<number[]>;
   /** Return PIDs holding the lock on a specific Firefox profile directory (no args/env read). */
@@ -313,8 +315,8 @@ async function listKnownProfileDirs(profilesRoot: string): Promise<string[]> {
   try {
     const ini = await fs.readFile(path.join(profilesRoot, "profiles.ini"), "utf8");
     profileDirs = parseProfilesIni(ini, profilesRoot);
-  } catch {
-    // profiles.ini may not exist
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
   }
   try {
     const profilesSubdir = path.join(profilesRoot, "Profiles");
@@ -325,8 +327,8 @@ async function listKnownProfileDirs(profilesRoot: string): Promise<string[]> {
         if (!profileDirs.includes(full)) profileDirs.push(full);
       }
     }
-  } catch {
-    // Profiles subdir may not exist
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
   }
   return profileDirs;
 }
@@ -377,6 +379,86 @@ export async function discoverBidiWsUrls(
   return urls;
 }
 
+async function resolveSystemExecutable(candidates: string[], fallback: string): Promise<string> {
+  for (const candidate of candidates) {
+    try {
+      await fs.access(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return fallback;
+}
+
+export interface FindProfileOwnerOptions {
+  /** Explicit `lsof` binary path override (primarily for tests). */
+  lsofBin?: string;
+  /** Platform override (primarily for tests). */
+  platform?: NodeJS.Platform;
+  /** PATH string override (primarily for tests). */
+  pathEnv?: string;
+  /** Standard system search directories override (primarily for tests). */
+  searchDirs?: string[];
+}
+
+/**
+ * Resolve an executable absolute path to `lsof` without relying on `/usr/sbin` being on `PATH`
+ * (`/usr/sbin/lsof` first on macOS; `/usr/bin/lsof`, `/bin/lsof`, `/usr/sbin/lsof`, `/sbin/lsof`,
+ * and absolute `PATH` entries on Linux). Throws if `lsof` cannot be located or executed.
+ */
+export async function resolveLsofBinary(options: FindProfileOwnerOptions = {}): Promise<string> {
+  if (options.lsofBin !== undefined) {
+    const explicit = options.lsofBin.trim();
+    if (!explicit) {
+      throw new Error("Cannot verify Firefox profile lock owner: empty lsof binary path.");
+    }
+    try {
+      await fs.access(explicit, fsConstants.X_OK);
+      return explicit;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code ?? "unavailable";
+      throw new Error(
+        `Cannot verify Firefox profile lock owner: lsof binary '${explicit}' is not executable (${code}).`,
+      );
+    }
+  }
+
+  const platform = options.platform ?? process.platform;
+  const fixedDirs =
+    options.searchDirs ??
+    (platform === "darwin"
+      ? ["/usr/sbin", "/usr/bin", "/bin", "/sbin"]
+      : ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
+  const pathDirs = (options.pathEnv ?? process.env.PATH ?? "")
+    .split(path.delimiter)
+    .map((d) => d.trim())
+    .filter((d) => d.length > 0 && path.isAbsolute(d));
+
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  for (const dir of [...fixedDirs, ...pathDirs]) {
+    const candidate = path.join(dir, "lsof");
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      candidates.push(candidate);
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      await fs.access(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  throw new Error(
+    `Cannot verify Firefox profile lock owner: 'lsof' executable not found (checked ${candidates.join(", ") || "no candidate directories"}).`,
+  );
+}
+
 /**
  * Inspect running processes using ONLY `ps -axo pid=,ppid=,comm=` (never reads args or env)
  * to detect the main Firefox application process without matching Playwright/Camoufox binaries.
@@ -385,9 +467,10 @@ export async function defaultFindRunningFirefoxPids(firefoxApp: string): Promise
   const expectedBinary = firefoxApp.endsWith(".app")
     ? path.join(firefoxApp, "Contents", "MacOS", "firefox")
     : firefoxApp;
+  const psBin = await resolveSystemExecutable(["/bin/ps", "/usr/bin/ps"], "ps");
 
   const stdout = await new Promise<string>((resolve, reject) => {
-    execFile("ps", ["-axo", "pid=,ppid=,comm="], { maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
+    execFile(psBin, ["-axo", "pid=,ppid=,comm="], { maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
       if (err) return reject(err);
       resolve(out);
     });
@@ -415,65 +498,126 @@ function defaultIsPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EPERM") return true;
     return false;
   }
 }
 
+async function runLsofForLock(
+  lsofBin: string,
+  args: string[],
+  lockPath: string,
+  timeoutMs: number,
+): Promise<number[]> {
+  const { err, stdout, stderr } = await new Promise<{
+    err: (Error & { code?: number | string | null; killed?: boolean; signal?: NodeJS.Signals | null }) | null;
+    stdout: string;
+    stderr: string;
+  }>((resolve) => {
+    execFile(lsofBin, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (error, out, errOut) => {
+      resolve({
+        err: error as (Error & { code?: number | string | null; killed?: boolean; signal?: NodeJS.Signals | null }) | null,
+        stdout: out || "",
+        stderr: errOut || "",
+      });
+    });
+  });
+
+  if (err) {
+    const stderrTrimmed = stderr.trim();
+    // `lsof` exits 1 with empty stderr when 0 files match (or when one of several `-p` PIDs
+    // exited mid-check while still printing matching surviving PIDs to stdout). Any spawn error,
+    // signal/timeout, exit code != 1, or diagnostic stderr on an existing lock file is a real error.
+    const isCleanNoMatchOrPartialExit =
+      err.code === 1 && !err.killed && !err.signal && stderrTrimmed.length === 0;
+
+    if (!isCleanNoMatchOrPartialExit) {
+      if (err.code === 1 && !err.killed && !err.signal) {
+        const stillExists = await fs
+          .access(lockPath)
+          .then(() => true)
+          .catch((accessErr) => {
+            if ((accessErr as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+            throw accessErr;
+          });
+        if (!stillExists) {
+          return [];
+        }
+      }
+      const detail = (stderrTrimmed || err.message || `exit code ${String(err.code)}`).trim();
+      throw new Error(`lsof ('${lsofBin}') failed inspecting '${lockPath}': ${detail}`);
+    }
+  }
+
+  const trimmedOut = stdout.trim();
+  if (!trimmedOut) return [];
+
+  const found: number[] = [];
+  for (const tok of trimmedOut.split(/\s+/)) {
+    if (!/^\d+$/.test(tok)) {
+      throw new Error(`Unexpected non-PID output from '${lsofBin}' for '${lockPath}': ${JSON.stringify(tok)}`);
+    }
+    const pid = Number(tok);
+    if (Number.isInteger(pid) && pid > 0 && defaultIsPidAlive(pid)) {
+      found.push(pid);
+    }
+  }
+  return found;
+}
+
 /**
  * Determine which running PID(s) hold the lock on a specific Firefox profile directory,
- * using `lsof -n -P -w -a -p <candidatePids> -t <profileDir>/.parentlock` (and Linux `lock`
+ * using `<lsofBin> -n -P -w -a -p <candidatePids> -t <profileDir>/.parentlock` (and Linux `lock`
  * symlink fallback). Restricting `lsof` to `-p <candidatePids>` avoids a full-system macOS
- * `lsof` scan (~15-30s) and completes in <100ms while outputting ONLY numeric PIDs — never
- * reading process arguments or environment variables.
+ * `lsof` scan (~7-30s) and completes in <100ms while outputting ONLY numeric PIDs — never
+ * reading process arguments or environment variables. Throws if `lsof` is missing or errors.
  */
 export async function defaultFindProfileOwnerPids(
   profileDir: string,
   candidatePids?: number[],
+  options: FindProfileOwnerOptions = {},
 ): Promise<number[]> {
-  const realDir = await fs.realpath(profileDir).catch(() => path.resolve(profileDir));
+  const lsofBin = await resolveLsofBinary(options);
+  const realDir = await fs.realpath(profileDir).catch((err) => {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return path.resolve(profileDir);
+    throw err;
+  });
   const parentLockPath = path.join(realDir, ".parentlock");
   const pids = new Set<number>();
 
   const hasParentLock = await fs
     .access(parentLockPath)
     .then(() => true)
-    .catch(() => false);
+    .catch((err) => {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+      throw err;
+    });
 
   if (hasParentLock) {
     const pidsToCheck =
-      candidatePids ?? (await defaultFindRunningFirefoxPids(DEFAULT_FIREFOX_APP_MAC).catch(() => []));
+      candidatePids ?? (await defaultFindRunningFirefoxPids(DEFAULT_FIREFOX_APP_MAC));
     if (pidsToCheck.length > 0) {
       const validPids = pidsToCheck.filter((p) => Number.isInteger(p) && p > 0);
-      if (validPids.length > 0) {
-        const lsofOut = await new Promise<string>((resolve) => {
-          execFile(
-            "lsof",
-            ["-n", "-P", "-w", "-a", "-p", validPids.join(","), "-t", parentLockPath],
-            { timeout: 10_000 },
-            (_err, stdout) => {
-              resolve(stdout || "");
-            },
-          );
-        });
-        for (const tok of lsofOut.trim().split(/\s+/)) {
-          const pid = Number(tok);
-          if (Number.isInteger(pid) && pid > 0 && defaultIsPidAlive(pid)) {
-            pids.add(pid);
-          }
-        }
+      if (validPids.length === 0) {
+        throw new Error(`Invalid candidate Firefox PIDs: ${JSON.stringify(pidsToCheck)}`);
+      }
+      for (const pid of await runLsofForLock(
+        lsofBin,
+        ["-n", "-P", "-w", "-a", "-p", validPids.join(","), "-t", parentLockPath],
+        parentLockPath,
+        10_000,
+      )) {
+        pids.add(pid);
       }
     } else if (candidatePids === undefined) {
-      const lsofOut = await new Promise<string>((resolve) => {
-        execFile("lsof", ["-n", "-P", "-w", "-t", parentLockPath], { timeout: 30_000 }, (_err, stdout) => {
-          resolve(stdout || "");
-        });
-      });
-      for (const tok of lsofOut.trim().split(/\s+/)) {
-        const pid = Number(tok);
-        if (Number.isInteger(pid) && pid > 0 && defaultIsPidAlive(pid)) {
-          pids.add(pid);
-        }
+      for (const pid of await runLsofForLock(
+        lsofBin,
+        ["-n", "-P", "-w", "-t", parentLockPath],
+        parentLockPath,
+        30_000,
+      )) {
+        pids.add(pid);
       }
     }
   }
@@ -493,8 +637,11 @@ export async function defaultFindProfileOwnerPids(
           pids.add(pid);
         }
       }
-    } catch {
-      // No `lock` symlink
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT" && code !== "EINVAL") {
+        throw err;
+      }
     }
   }
 
@@ -560,10 +707,11 @@ async function getMacGracefulQuitBinary(): Promise<string> {
       }
       const srcPath = path.join(helperDir, `graceful-quit-${hash}-${process.pid}.swift`);
       const tmpBinPath = path.join(helperDir, `graceful-quit-${hash}-${process.pid}.tmp`);
+      const swiftcBin = await resolveSystemExecutable(["/usr/bin/swiftc"], "swiftc");
       await fs.writeFile(srcPath, MACOS_QUIT_HELPER_SWIFT, "utf8");
       try {
         await new Promise<void>((resolve, reject) => {
-          execFile("swiftc", [srcPath, "-o", tmpBinPath], { timeout: 60_000 }, (err, _so, se) => {
+          execFile(swiftcBin, [srcPath, "-o", tmpBinPath], { timeout: 60_000 }, (err, _so, se) => {
             if (err) reject(new Error(`swiftc failed compiling graceful-quit helper: ${(se || err.message).trim()}`));
             else resolve();
           });
@@ -627,13 +775,14 @@ export async function defaultStartFirefoxBackground(
   port: number,
   profileDir?: string,
   extraArgs: string[] = [],
-  openBin = "open",
+  openBin?: string,
 ): Promise<void> {
   const ffArgs = ["--remote-debugging-port", String(port), ...extraArgs];
   if (profileDir) {
     ffArgs.push("-profile", path.resolve(profileDir), "-no-remote");
   }
   if (process.platform === "darwin" && firefoxApp.endsWith(".app")) {
+    const resolvedOpenBin = openBin ?? (await resolveSystemExecutable(["/usr/bin/open"], "open"));
     // When launching an explicit profile directory, pass `-n` so LaunchServices opens a new
     // background Firefox.app instance instead of handing the AppleEvent to an already-open profile.
     const openArgs = [
@@ -645,7 +794,7 @@ export async function defaultStartFirefoxBackground(
       ...ffArgs,
     ];
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(openBin, openArgs, {
+      const child = spawn(resolvedOpenBin, openArgs, {
         stdio: "ignore",
       });
       child.once("error", reject);
@@ -1147,7 +1296,10 @@ export async function connectRealFirefox(
   const startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
   const profilesRoot = deps.firefoxProfilesRoot ?? defaultFirefoxProfilesRoot();
   const findRunningPids = deps.findRunningFirefoxPids ?? defaultFindRunningFirefoxPids;
-  const findProfileOwnerPids = deps.findProfileOwnerPids ?? defaultFindProfileOwnerPids;
+  const findProfileOwnerPids =
+    deps.findProfileOwnerPids ??
+    ((profileDir: string, candidatePids?: number[]) =>
+      defaultFindProfileOwnerPids(profileDir, candidatePids, { lsofBin: deps.lsofBin }));
   const requestGracefulQuit = deps.requestGracefulQuit ?? defaultRequestGracefulQuit;
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   const startFirefoxBg = deps.startFirefoxBackground ?? defaultStartFirefoxBackground;
@@ -1171,14 +1323,28 @@ export async function connectRealFirefox(
   let connected = await tryCandidates();
 
   if (!connected) {
-    const allFirefoxPids = await findRunningPids(firefoxApp).catch(() => [] as number[]);
+    let allFirefoxPids: number[];
+    try {
+      allFirefoxPids = await findRunningPids(firefoxApp);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Refusing ${options.relaunch ? "--relaunch" : "Firefox inspection"}: failed to inspect running Firefox processes (${detail}).`,
+      );
+    }
     for (const pid of allFirefoxPids) protectedRealFirefoxPids.add(pid);
 
     if (options.profileDir) {
       const resolvedProfileDir = path.resolve(options.profileDir);
-      const profileOwnerPids = await findProfileOwnerPids(resolvedProfileDir, allFirefoxPids).catch(
-        () => [] as number[],
-      );
+      let profileOwnerPids: number[];
+      try {
+        profileOwnerPids = await findProfileOwnerPids(resolvedProfileDir, allFirefoxPids);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Refusing ${options.relaunch ? "--relaunch " : ""}for profile '${resolvedProfileDir}': failed to verify profile lock owner (${detail}).`,
+        );
+      }
       for (const pid of profileOwnerPids) protectedRealFirefoxPids.add(pid);
 
       if (!options.relaunch) {
@@ -1188,6 +1354,50 @@ export async function connectRealFirefox(
         throw new Error(
           `Refusing --relaunch for profile '${resolvedProfileDir}': multiple processes (${profileOwnerPids.join(", ")}) hold its lock.`,
         );
+      }
+
+      // Fail closed: if any Firefox instance is running while the target profile reported no lock
+      // owner, prove every running Firefox PID owns a distinct known profile before touching prefs.js
+      // or launching. If any running Firefox PID has an unknown owner, refuse immediately.
+      if (profileOwnerPids.length === 0 && allFirefoxPids.length > 0) {
+        const targetRealDir = await fs.realpath(resolvedProfileDir).catch(() => resolvedProfileDir);
+        let knownProfiles: string[];
+        try {
+          knownProfiles = await listKnownProfileDirs(profilesRoot);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new Error(
+            `Refusing --relaunch for profile '${resolvedProfileDir}': failed to inspect known Firefox profiles (${detail}).`,
+          );
+        }
+        const unaccountedPids = new Set<number>(allFirefoxPids);
+
+        for (const candidateDir of knownProfiles) {
+          if (unaccountedPids.size === 0) break;
+          const candidateRealDir = await fs.realpath(candidateDir).catch(() => path.resolve(candidateDir));
+          if (candidateRealDir === targetRealDir) continue;
+
+          let otherOwners: number[];
+          try {
+            otherOwners = await findProfileOwnerPids(candidateDir, Array.from(unaccountedPids));
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(
+              `Refusing --relaunch for profile '${resolvedProfileDir}': failed to verify running Firefox profile owners (${detail}).`,
+            );
+          }
+          for (const pid of otherOwners) {
+            protectedRealFirefoxPids.add(pid);
+            unaccountedPids.delete(pid);
+          }
+        }
+
+        if (unaccountedPids.size > 0) {
+          throw new Error(
+            `Refusing --relaunch for profile '${resolvedProfileDir}': Firefox is running (pids: ${Array.from(unaccountedPids).join(", ")}) ` +
+              `with an unknown profile owner, so Browserplex cannot prove '${resolvedProfileDir}' is not already in use.`,
+          );
+        }
       }
 
       if (profileOwnerPids.length === 1) {
@@ -1229,7 +1439,22 @@ export async function connectRealFirefox(
         throw buildMissingPortError(options.sessionName ?? "firefox", allFirefoxPids.length > 0, firefoxApp);
       }
 
-      const knownProfiles = await listKnownProfileDirs(profilesRoot);
+      if (!deps.findProfileOwnerPids) {
+        try {
+          await resolveLsofBinary({ lsofBin: deps.lsofBin });
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new Error(`Refusing --relaunch: failed to verify Firefox profile lock owner (${detail}).`);
+        }
+      }
+
+      let knownProfiles: string[];
+      try {
+        knownProfiles = await listKnownProfileDirs(profilesRoot);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`Refusing --relaunch: failed to inspect Firefox profiles in '${profilesRoot}' (${detail}).`);
+      }
       let restoreProfileDir: string | undefined;
 
       if (allFirefoxPids.length > 0) {
@@ -1243,7 +1468,15 @@ export async function connectRealFirefox(
         const solePid = allFirefoxPids[0];
         const matchingProfiles: string[] = [];
         for (const dir of knownProfiles) {
-          const owners = await findProfileOwnerPids(dir, allFirefoxPids).catch(() => [] as number[]);
+          let owners: number[];
+          try {
+            owners = await findProfileOwnerPids(dir, allFirefoxPids);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(
+              `Refusing --relaunch: failed to verify profile lock owner for '${dir}' (${detail}).`,
+            );
+          }
           if (owners.includes(solePid)) {
             matchingProfiles.push(dir);
           }
@@ -1251,7 +1484,8 @@ export async function connectRealFirefox(
         if (matchingProfiles.length !== 1) {
           throw new Error(
             `Refusing --relaunch because running Firefox (pid ${solePid}) could not be uniquely matched to a profile in '${profilesRoot}' ` +
-              `(matched ${matchingProfiles.length}). Pass --firefox-profile <dir> to target that profile explicitly.`,
+              `(matched ${matchingProfiles.length}; profile owner is ${matchingProfiles.length === 0 ? "unknown" : "ambiguous"}). ` +
+              `Pass --firefox-profile <dir> to target that profile explicitly.`,
           );
         }
         restoreProfileDir = matchingProfiles[0];
@@ -1268,12 +1502,34 @@ export async function connectRealFirefox(
           );
         }
         protectedRealFirefoxPids.delete(solePid);
-      } else if (knownProfiles.length === 1) {
-        restoreProfileDir = knownProfiles[0];
-      } else if (knownProfiles.length > 1) {
-        const iniRaw = await fs.readFile(path.join(profilesRoot, "profiles.ini"), "utf8").catch(() => "");
-        if (iniRaw) {
-          restoreProfileDir = resolveDefaultProfileFromIni(iniRaw, profilesRoot);
+      } else {
+        if (knownProfiles.length === 1) {
+          restoreProfileDir = knownProfiles[0];
+        } else if (knownProfiles.length > 1) {
+          const iniRaw = await fs.readFile(path.join(profilesRoot, "profiles.ini"), "utf8").catch((err) => {
+            if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return "";
+            throw err;
+          });
+          if (iniRaw) {
+            restoreProfileDir = resolveDefaultProfileFromIni(iniRaw, profilesRoot);
+          }
+        }
+
+        if (restoreProfileDir) {
+          let existingOwners: number[];
+          try {
+            existingOwners = await findProfileOwnerPids(restoreProfileDir, allFirefoxPids);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(
+              `Refusing --relaunch: failed to verify profile lock owner for '${restoreProfileDir}' (${detail}).`,
+            );
+          }
+          if (existingOwners.length > 0) {
+            throw new Error(
+              `Refusing --relaunch: profile '${restoreProfileDir}' is locked by running process(es) (${existingOwners.join(", ")}) not matching '${firefoxApp}'.`,
+            );
+          }
         }
       }
 
