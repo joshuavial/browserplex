@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as actions from "../core/actions.js";
-import { connectRealFirefox, defaultRequestGracefulQuit } from "../core/real-firefox.js";
+import {
+  connectRealFirefox,
+  defaultFindProfileOwnerPids,
+  defaultStartFirefoxBackground,
+} from "../core/real-firefox.js";
 import { sessionManager } from "../core/sessions.js";
 
 const RUN_LIVE = process.env.REAL_FIREFOX_TEST === "1";
@@ -164,6 +168,17 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
         proc.kill("SIGTERM");
         await Promise.race([exited, sleep(5_000)]);
       }
+    }
+    if (relaunchProfileDir) {
+      const pids = await defaultFindProfileOwnerPids(relaunchProfileDir).catch(() => []);
+      for (const pid of pids) {
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch {
+          // Already exited
+        }
+      }
+      await sleep(500);
     }
     if (server) {
       await new Promise<void>((r) => server!.close(() => r()));
@@ -370,7 +385,7 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
       noBidiProc.once("exit", (code, signal) => r({ code, signal })),
     );
 
-    for (let i = 0; i < 300 && restoredTabHits < 1; i++) {
+    for (let i = 0; i < 600 && restoredTabHits < 1; i++) {
       await sleep(100);
     }
     expect(restoredTabHits).toBeGreaterThanOrEqual(1);
@@ -388,20 +403,17 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
         profileDir: relaunchProfileDir,
         firefoxApp: FIREFOX_BIN,
         relaunch: true,
-        startupTimeoutMs: 35_000,
+        startupTimeoutMs: 60_000,
       },
       undefined,
       {
-        startFirefoxBackground: async (app, _port, prof) => {
+        startFirefoxBackground: async (app, port, prof) => {
+          expect(port).toBe(0);
+          expect(prof).toBe(relaunchProfileDir);
           checkpointsAtQuit = JSON.parse(
             await readFile(join(prof!, "sessionCheckpoints.json"), "utf8"),
           ) as Record<string, boolean>;
-          const relaunched = spawn(
-            app,
-            ["-profile", prof!, "-no-remote", "--remote-debugging-port", "0", "-headless"],
-            { stdio: "ignore" },
-          );
-          extraProcs.push(relaunched);
+          await defaultStartFirefoxBackground(app, port, prof, ["-headless"]);
         },
       },
     );

@@ -13,6 +13,7 @@ import {
   discoverBidiWsUrls,
   parseProfilesIni,
   protectedRealFirefoxPids,
+  resolveDefaultProfileFromIni,
   validateLoopbackWsUrl,
 } from "../core/real-firefox.js";
 import { findOrphans, listProcesses, updateLedger } from "../core/reaper.js";
@@ -580,6 +581,155 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     expect(navCmd?.params.context).toBe("bp-tab-2");
     expect(srv.tabs.find((t) => t.context === "jv-tab-1")?.url).toBe("https://mail.google.com/");
     expect(srv.tabs.find((t) => t.context === "bp-tab-2")?.url).toBe("https://x.com/jv/likes");
+  });
+
+  it("re-launches the exact inferred non-default profile on ephemeral port 0 and constrains discovery to it", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "bp-ff-inferred-root-"));
+    tempDirs.push(rootDir);
+    const profA = join(rootDir, "Profiles", "aaaa.default-release");
+    const profB = join(rootDir, "Profiles", "bbbb.work-custom");
+    await mkdir(profA, { recursive: true });
+    await mkdir(profB, { recursive: true });
+    await writeFile(
+      join(rootDir, "profiles.ini"),
+      [
+        "[Install1111]",
+        "Default=Profiles/aaaa.default-release",
+        "Locked=1",
+        "",
+        "[Profile0]",
+        "Name=default-release",
+        "IsRelative=1",
+        "Path=Profiles/aaaa.default-release",
+        "Default=1",
+        "",
+        "[Profile1]",
+        "Name=work-custom",
+        "IsRelative=1",
+        "Path=Profiles/bbbb.work-custom",
+      ].join("\n"),
+    );
+    expect(resolveDefaultProfileFromIni(await readFile(join(rootDir, "profiles.ini"), "utf8"), rootDir)).toBe(profA);
+    await writeFile(join(profB, "sessionstore.jsonlz4"), "saved-b");
+
+    // Put a decoy server on profA that only appears AFTER relaunch starts, ensuring discovery is
+    // strictly constrained to profB (the profile that was actually running before --relaunch)!
+    let srvA: Awaited<ReturnType<typeof startFakeBidiServer>> | undefined;
+    let srvB: Awaited<ReturnType<typeof startFakeBidiServer>> | undefined;
+    let alive = true;
+    const requestGracefulQuit = vi.fn(async () => {
+      alive = false;
+    });
+    const startFirefoxBackground = vi.fn(async (_app: string, port: number, launchedProf?: string) => {
+      expect(port).toBe(0);
+      expect(launchedProf).toBe(profB);
+      srvA = await startFakeBidiServer({ initialTabs: [{ context: "wrong-a", url: "https://wrong.example/" }] });
+      srvB = await startFakeBidiServer({ initialTabs: [{ context: "right-b", url: "https://right.example/" }] });
+      fakeServers.push(srvA, srvB);
+      await writeFile(join(profA, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srvA.port }));
+      await writeFile(join(profB, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srvB.port }));
+    });
+
+    const s = await connectRealFirefox(
+      { sessionName: "inferred-b", relaunch: true, startupTimeoutMs: 5000 },
+      undefined,
+      {
+        firefoxProfilesRoot: rootDir,
+        findRunningFirefoxPids: async () => [7702],
+        findProfileOwnerPids: async (dir) => (dir === profB ? [7702] : []),
+        requestGracefulQuit,
+        isPidAlive: () => alive,
+        startFirefoxBackground,
+      },
+    );
+
+    expect(startFirefoxBackground).toHaveBeenCalledWith("/Applications/Firefox.app", 0, profB);
+    expect(await readFile(join(profB, "prefs.js"), "utf8")).toContain(
+      'user_pref("browser.sessionstore.resume_session_once", true);',
+    );
+    expect(s.wsUrl).toBe(srvB!.wsUrl);
+    await s.close();
+  });
+
+  it("passes -n to macOS open when launching an explicit profile directory", async () => {
+    if (process.platform !== "darwin") return;
+    const binDir = await mkdtemp(join(tmpdir(), "bp-ff-open-"));
+    const profDir = await mkdtemp(join(tmpdir(), "bp-ff-open-prof-"));
+    tempDirs.push(binDir, profDir);
+    const argsOut = join(binDir, "open-args.json");
+    const fakeOpen = join(binDir, "fake-open");
+    await writeFile(
+      fakeOpen,
+      `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(argsOut)}, JSON.stringify(process.argv.slice(2)));\n`,
+    );
+    await chmod(fakeOpen, 0o755);
+
+    await defaultStartFirefoxBackground("/Applications/Firefox.app", 0, profDir, [], fakeOpen);
+    const withProfileArgs = JSON.parse(await readFile(argsOut, "utf8")) as string[];
+    expect(withProfileArgs).toEqual([
+      "-g",
+      "-n",
+      "-a",
+      "/Applications/Firefox.app",
+      "--args",
+      "--remote-debugging-port",
+      "0",
+      "-profile",
+      profDir,
+      "-no-remote",
+    ]);
+
+    await defaultStartFirefoxBackground("/Applications/Firefox.app", 9222, undefined, [], fakeOpen);
+    const defaultArgs = JSON.parse(await readFile(argsOut, "utf8")) as string[];
+    expect(defaultArgs).toEqual([
+      "-g",
+      "-a",
+      "/Applications/Firefox.app",
+      "--args",
+      "--remote-debugging-port",
+      "9222",
+    ]);
+  });
+
+  it("pins fillForm to a single tab context even if a concurrent tabs switch mutates activeContext mid-fill", async () => {
+    let switchedDuringFirstField = false;
+    let triggerSwitch: (() => Promise<void>) | undefined;
+    const srv = await startFakeBidiServer({
+      initialTabs: [{ context: "jv-tab-1", url: "https://mail.google.com/" }],
+      onCommand(cmd) {
+        // Right when field 1's keyboard input arrives, trigger a concurrent switch to jv-tab-1
+        if (
+          cmd.method === "input.performActions" &&
+          !switchedDuringFirstField &&
+          Array.isArray(cmd.params.actions) &&
+          (cmd.params.actions[0] as { type?: string } | undefined)?.type === "key"
+        ) {
+          switchedDuringFirstField = true;
+          void triggerSwitch?.();
+        }
+        return undefined;
+      },
+    });
+    fakeServers.push(srv);
+
+    await actions.sessionCreate({ name: "rf-fill-race", type: "real-firefox", wsUrl: srv.wsUrl });
+    triggerSwitch = async () => {
+      await actions.browserTabs({ session: "rf-fill-race", action: "switch", index: 0 });
+    };
+
+    await actions.browserFillForm({
+      session: "rf-fill-race",
+      fields: [
+        { selector: "#field-1", value: "alpha" },
+        { selector: "#field-2", value: "beta" },
+      ],
+    });
+
+    const inputContexts = srv.recorded
+      .filter((c) => c.method === "input.performActions")
+      .map((c) => c.params.context);
+    expect(inputContexts.length).toBeGreaterThanOrEqual(4);
+    expect(new Set(inputContexts)).toEqual(new Set(["bp-tab-1"]));
   });
 
   it("double-forks binary launches so relaunched Firefox is never owned or reaped by the daemon reaper", async () => {

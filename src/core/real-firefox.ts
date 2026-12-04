@@ -97,6 +97,7 @@ export interface RealFirefoxSession {
   evaluate(script: string): Promise<unknown>;
   click(selector: string, refMap: RefMap, timeoutMs?: number): Promise<void>;
   type(selector: string, text: string, submit: boolean, refMap: RefMap, timeoutMs?: number): Promise<void>;
+  fillForm(fields: Array<{ selector: string; value: string }>, refMap: RefMap, timeoutMs?: number): Promise<void>;
   pressKey(key: string): Promise<void>;
   hover(selector: string, refMap: RefMap, timeoutMs?: number): Promise<void>;
   scroll(options?: RealFirefoxScrollOptions): Promise<{ deltaX: number; deltaY: number; scrollX: number; scrollY: number }>;
@@ -190,6 +191,70 @@ export function parseProfilesIni(iniContent: string, rootDir: string): string[] 
   }
   flush();
   return dirs;
+}
+
+/**
+ * Resolve a unique default profile directory from `profiles.ini` (`[Install*]` `Default=...`
+ * first, else a sole `[Profile*]` with `Default=1`), returning `undefined` if ambiguous or absent.
+ */
+export function resolveDefaultProfileFromIni(iniContent: string, rootDir: string): string | undefined {
+  const installDefaults = new Set<string>();
+  const profileDefaults = new Set<string>();
+  let section = "";
+  let currentPath: string | undefined;
+  let isRelative = true;
+  let isDefault = false;
+  let installDefault: string | undefined;
+
+  const flush = () => {
+    if (section.startsWith("install") && installDefault) {
+      const resolved = path.isAbsolute(installDefault)
+        ? path.resolve(installDefault)
+        : path.resolve(rootDir, installDefault);
+      installDefaults.add(resolved);
+    } else if (section.startsWith("profile") && isDefault && currentPath) {
+      const resolved = isRelative ? path.resolve(rootDir, currentPath) : path.resolve(currentPath);
+      profileDefaults.add(resolved);
+    }
+    currentPath = undefined;
+    isRelative = true;
+    isDefault = false;
+    installDefault = undefined;
+  };
+
+  for (const rawLine of iniContent.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(";") || line.startsWith("#")) continue;
+    if (line.startsWith("[") && line.endsWith("]")) {
+      flush();
+      section = line.slice(1, -1).trim().toLowerCase();
+      continue;
+    }
+    const eq = line.indexOf("=");
+    if (eq < 0) continue;
+    const key = line.slice(0, eq).trim().toLowerCase();
+    const val = line.slice(eq + 1).trim();
+    if (section.startsWith("install") && key === "default") {
+      installDefault = val;
+    } else if (section.startsWith("profile")) {
+      if (key === "path") currentPath = val;
+      else if (key === "isrelative") isRelative = val !== "0";
+      else if (key === "default") isDefault = val === "1";
+    }
+  }
+  flush();
+
+  if (installDefaults.size === 1) return installDefaults.values().next().value;
+  if (installDefaults.size > 1) return undefined;
+  if (profileDefaults.size === 1) return profileDefaults.values().next().value;
+  return undefined;
+}
+
+async function clearStaleBidiServerFiles(profileDir: string): Promise<void> {
+  await Promise.all([
+    fs.rm(path.join(profileDir, "WebDriverBiDiServer.json"), { force: true }).catch(() => {}),
+    fs.rm(path.join(profileDir, "DevToolsActivePort"), { force: true }).catch(() => {}),
+  ]);
 }
 
 async function readProfileBidiEndpoint(profileDir: string): Promise<{ wsUrl: string; mtimeMs: number; locked: boolean } | null> {
@@ -561,20 +626,31 @@ export async function defaultStartFirefoxBackground(
   port: number,
   profileDir?: string,
   extraArgs: string[] = [],
+  openBin = "open",
 ): Promise<void> {
   const ffArgs = ["--remote-debugging-port", String(port), ...extraArgs];
   if (profileDir) {
     ffArgs.push("-profile", path.resolve(profileDir), "-no-remote");
   }
   if (process.platform === "darwin" && firefoxApp.endsWith(".app")) {
+    // When launching an explicit profile directory, pass `-n` so LaunchServices opens a new
+    // background Firefox.app instance instead of handing the AppleEvent to an already-open profile.
+    const openArgs = [
+      "-g",
+      ...(profileDir ? ["-n"] : []),
+      "-a",
+      firefoxApp,
+      "--args",
+      ...ffArgs,
+    ];
     await new Promise<void>((resolve, reject) => {
-      const child = spawn("open", ["-g", "-a", firefoxApp, "--args", ...ffArgs], {
+      const child = spawn(openBin, openArgs, {
         stdio: "ignore",
       });
       child.once("error", reject);
       child.once("exit", (code) => {
         if (code === 0) resolve();
-        else reject(new Error(`open -g -a ${firefoxApp} exited with code ${String(code)}`));
+        else reject(new Error(`open ${openArgs.slice(0, 3).join(" ")} ${firefoxApp} exited with code ${String(code)}`));
       });
     });
     return;
@@ -1075,8 +1151,11 @@ export async function connectRealFirefox(
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   const startFirefoxBg = deps.startFirefoxBackground ?? defaultStartFirefoxBackground;
 
-  const tryCandidates = async (): Promise<{ ws: WebSocket; wsUrl: string } | null> => {
-    const urls = await discoverBidiWsUrls(options, profilesRoot);
+  const tryCandidates = async (
+    overrideProfileDir?: string,
+  ): Promise<{ ws: WebSocket; wsUrl: string } | null> => {
+    const effectiveOptions = overrideProfileDir ? { ...options, profileDir: overrideProfileDir } : options;
+    const urls = await discoverBidiWsUrls(effectiveOptions, profilesRoot);
     for (const candidate of urls) {
       try {
         const ws = await openBidiSocket(candidate, 2_500);
@@ -1127,13 +1206,16 @@ export async function connectRealFirefox(
       }
 
       await armOneShotSessionRestore(resolvedProfileDir);
-      const targetPort = options.port ?? DEFAULT_BIDI_PORT;
+      await clearStaleBidiServerFiles(resolvedProfileDir);
+      // Default to ephemeral port 0 when discovering through WebDriverBiDiServer.json in the profile,
+      // avoiding collisions if an unrelated Firefox/Chrome already owns port 9222.
+      const targetPort = options.port ?? 0;
       await startFirefoxBg(firefoxApp, targetPort, resolvedProfileDir);
 
       const startDeadline = Date.now() + startupTimeoutMs;
       while (Date.now() < startDeadline && !connected) {
         await sleep(200);
-        connected = await tryCandidates();
+        connected = await tryCandidates(resolvedProfileDir);
       }
       if (!connected) {
         throw new Error(
@@ -1187,23 +1269,30 @@ export async function connectRealFirefox(
         protectedRealFirefoxPids.delete(solePid);
       } else if (knownProfiles.length === 1) {
         restoreProfileDir = knownProfiles[0];
+      } else if (knownProfiles.length > 1) {
+        const iniRaw = await fs.readFile(path.join(profilesRoot, "profiles.ini"), "utf8").catch(() => "");
+        if (iniRaw) {
+          restoreProfileDir = resolveDefaultProfileFromIni(iniRaw, profilesRoot);
+        }
       }
 
       if (restoreProfileDir) {
         await armOneShotSessionRestore(restoreProfileDir);
+        await clearStaleBidiServerFiles(restoreProfileDir);
       }
 
-      const targetPort = options.port ?? DEFAULT_BIDI_PORT;
-      await startFirefoxBg(firefoxApp, targetPort, undefined);
+      const targetPort = options.port ?? (restoreProfileDir ? 0 : DEFAULT_BIDI_PORT);
+      await startFirefoxBg(firefoxApp, targetPort, restoreProfileDir);
 
       const startDeadline = Date.now() + startupTimeoutMs;
       while (Date.now() < startDeadline && !connected) {
         await sleep(200);
-        connected = await tryCandidates();
+        connected = await tryCandidates(restoreProfileDir);
       }
       if (!connected) {
         throw new Error(
-          `Relaunched Firefox with --remote-debugging-port ${targetPort}, but WebDriver BiDi did not become reachable on 127.0.0.1 within ${startupTimeoutMs}ms.`,
+          `Relaunched Firefox${restoreProfileDir ? ` profile '${restoreProfileDir}'` : ""} with --remote-debugging-port ${targetPort}, ` +
+            `but WebDriver BiDi did not become reachable on 127.0.0.1 within ${startupTimeoutMs}ms.`,
         );
       }
     }
@@ -1538,6 +1627,69 @@ export async function connectRealFirefox(
     }
   }
 
+  async function typeInContext(
+    ctx: string,
+    selector: string,
+    text: string,
+    submit: boolean,
+    refMap: RefMap,
+    timeoutMs = 5_000,
+  ): Promise<void> {
+    const { x, y, valueLength } = await locateVisiblePoint(ctx, selector, refMap, timeoutMs);
+
+    // Focus target via real BiDi pointer click
+    await send(
+      "input.performActions",
+      {
+        context: ctx,
+        actions: [
+          {
+            type: "pointer",
+            id: "mouse-0",
+            parameters: { pointerType: "mouse" },
+            actions: [
+              { type: "pointerMove", x, y, duration: 0 },
+              { type: "pointerDown", button: 0 },
+              { type: "pointerUp", button: 0 },
+            ],
+          },
+        ],
+      },
+      Math.max(DEFAULT_COMMAND_TIMEOUT_MS, timeoutMs),
+    );
+
+    // Clear any pre-existing characters purely via BiDi input.performActions (ArrowRight + Backspace)
+    const keyActions: Array<{ type: "keyDown" | "keyUp"; value: string }> = [];
+    if (valueLength > 0) {
+      for (let i = 0; i < valueLength; i++) {
+        keyActions.push({ type: "keyDown", value: "\uE014" }, { type: "keyUp", value: "\uE014" });
+      }
+      for (let i = 0; i < valueLength; i++) {
+        keyActions.push({ type: "keyDown", value: "\uE003" }, { type: "keyUp", value: "\uE003" });
+      }
+    }
+    for (const ch of Array.from(text)) {
+      const keyVal = ch === "\n" ? "\uE007" : ch;
+      keyActions.push({ type: "keyDown", value: keyVal }, { type: "keyUp", value: keyVal });
+    }
+    if (submit) {
+      keyActions.push({ type: "keyDown", value: "\uE007" }, { type: "keyUp", value: "\uE007" });
+    }
+
+    if (keyActions.length > 0) {
+      await send(
+        "input.performActions",
+        {
+          context: ctx,
+          actions: [{ type: "key", id: "keyboard-0", actions: keyActions }],
+        },
+        Math.max(DEFAULT_COMMAND_TIMEOUT_MS, timeoutMs),
+      );
+    }
+    await send("input.releaseActions", { context: ctx }).catch(() => {});
+    await refreshContextUrl(ctx);
+  }
+
   return {
     kind: "real-firefox",
     wsUrl,
@@ -1750,59 +1902,18 @@ export async function connectRealFirefox(
 
     async type(selector: string, text: string, submit: boolean, refMap: RefMap, timeoutMs = 5_000): Promise<void> {
       const ctx = activeContext;
-      const { x, y, valueLength } = await locateVisiblePoint(ctx, selector, refMap, timeoutMs);
+      await typeInContext(ctx, selector, text, submit, refMap, timeoutMs);
+    },
 
-      // Focus target via real BiDi pointer click
-      await send(
-        "input.performActions",
-        {
-          context: ctx,
-          actions: [
-            {
-              type: "pointer",
-              id: "mouse-0",
-              parameters: { pointerType: "mouse" },
-              actions: [
-                { type: "pointerMove", x, y, duration: 0 },
-                { type: "pointerDown", button: 0 },
-                { type: "pointerUp", button: 0 },
-              ],
-            },
-          ],
-        },
-        Math.max(DEFAULT_COMMAND_TIMEOUT_MS, timeoutMs),
-      );
-
-      // Clear any pre-existing characters purely via BiDi input.performActions (ArrowRight + Backspace)
-      const keyActions: Array<{ type: "keyDown" | "keyUp"; value: string }> = [];
-      if (valueLength > 0) {
-        for (let i = 0; i < valueLength; i++) {
-          keyActions.push({ type: "keyDown", value: "\uE014" }, { type: "keyUp", value: "\uE014" });
-        }
-        for (let i = 0; i < valueLength; i++) {
-          keyActions.push({ type: "keyDown", value: "\uE003" }, { type: "keyUp", value: "\uE003" });
-        }
+    async fillForm(
+      fields: Array<{ selector: string; value: string }>,
+      refMap: RefMap,
+      timeoutMs = 5_000,
+    ): Promise<void> {
+      const ctx = activeContext;
+      for (const field of fields) {
+        await typeInContext(ctx, field.selector, field.value, false, refMap, timeoutMs);
       }
-      for (const ch of Array.from(text)) {
-        const keyVal = ch === "\n" ? "\uE007" : ch;
-        keyActions.push({ type: "keyDown", value: keyVal }, { type: "keyUp", value: keyVal });
-      }
-      if (submit) {
-        keyActions.push({ type: "keyDown", value: "\uE007" }, { type: "keyUp", value: "\uE007" });
-      }
-
-      if (keyActions.length > 0) {
-        await send(
-          "input.performActions",
-          {
-            context: ctx,
-            actions: [{ type: "key", id: "keyboard-0", actions: keyActions }],
-          },
-          Math.max(DEFAULT_COMMAND_TIMEOUT_MS, timeoutMs),
-        );
-      }
-      await send("input.releaseActions", { context: ctx }).catch(() => {});
-      await refreshContextUrl(ctx);
     },
 
     async pressKey(key: string): Promise<void> {
@@ -1908,24 +2019,41 @@ export async function connectRealFirefox(
       });
       await send("input.releaseActions", { context: ctx }).catch(() => {});
 
-      const after = await callInPage<{ sx: number; sy: number; docHidden: boolean }>(
-        ctx,
-        `(spec) => {
-          ${IN_PAGE_ARIA_HELPERS}
-          if (spec) {
-            const { element } = findByRefOrSelector(spec);
-            if (element) {
-              return {
-                sx: element.scrollLeft || window.scrollX || 0,
-                sy: element.scrollTop || window.scrollY || 0,
-                docHidden: Boolean(document.hidden),
-              };
+      const readScrollState = () =>
+        callInPage<{ sx: number; sy: number; docHidden: boolean }>(
+          ctx,
+          `(spec) => {
+            ${IN_PAGE_ARIA_HELPERS}
+            if (spec) {
+              const { element } = findByRefOrSelector(spec);
+              if (element) {
+                return {
+                  sx: element.scrollLeft || window.scrollX || 0,
+                  sy: element.scrollTop || window.scrollY || 0,
+                  docHidden: Boolean(document.hidden),
+                };
+              }
             }
-          }
-          return { sx: window.scrollX || 0, sy: window.scrollY || 0, docHidden: Boolean(document.hidden) };
-        }`,
-        [spec],
-      );
+            return { sx: window.scrollX || 0, sy: window.scrollY || 0, docHidden: Boolean(document.hidden) };
+          }`,
+          [spec],
+        );
+
+      let after = await readScrollState();
+      // On active visible tabs under heavy CPU load, Gecko's APZ compositor flushes wheel deltas
+      // back to main-thread window.scrollY asynchronously across a few compositor frames.
+      if (
+        !after.docHidden &&
+        after.sx === before.sx &&
+        after.sy === before.sy &&
+        (Math.round(deltaX) !== 0 || Math.round(deltaY) !== 0)
+      ) {
+        for (let attempt = 0; attempt < 15; attempt++) {
+          await sleep(60);
+          after = await readScrollState();
+          if (after.sx !== before.sx || after.sy !== before.sy || after.docHidden) break;
+        }
+      }
 
       if (
         after.docHidden &&

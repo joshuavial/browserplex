@@ -771,9 +771,7 @@ export async function browserFillForm(args: {
   const rf = realFirefoxSession(s);
   if (rf) {
     rejectRealFirefoxFrame(frame);
-    for (const field of args.fields) {
-      await rf.type(field.selector, field.value, false, s.refMap, t);
-    }
+    await rf.fillForm(args.fields, s.refMap, t);
     return { text: `Filled ${args.fields.length} form field(s)` };
   }
   requirePageBacked(s, "browser_fill_form");
