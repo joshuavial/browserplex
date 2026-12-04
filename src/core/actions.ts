@@ -3,6 +3,7 @@ import { sessionManager } from "./sessions.js";
 import { storageManager } from "./storage.js";
 import { getEnhancedSnapshot, getSnapshotStats } from "./snapshot.js";
 import { getLocator, getSnapshotRoot, withFriendlyError } from "./locator.js";
+import { redactInventoryUrl } from "./url.js";
 
 /**
  * Normalize the `frame` argument to a string[] chain (outermost first), or
@@ -783,10 +784,11 @@ export async function browserTabs(args: {
   const act = args.action ?? "list";
 
   if (act === "list") {
-    const tabs = pages.map((p, i) => `${i}: ${p.url()}`);
+    const listed = pages.map((p, i) => ({ index: i, url: redactInventoryUrl(p.url()) }));
+    const tabs = listed.map((t) => `${t.index}: ${t.url}`);
     return {
       text: `Tabs (${pages.length}):\n${tabs.join("\n")}`,
-      data: pages.map((p, i) => ({ index: i, url: p.url() })),
+      data: listed,
     };
   } else if (act === "new") {
     const newPage = await s.context.newPage();
@@ -800,7 +802,7 @@ export async function browserTabs(args: {
       throw new Error(`Invalid tab index. Valid range: 0-${pages.length - 1}`);
     }
     s.page = pages[args.index];
-    return { text: `Switched to tab ${args.index}: ${s.page.url()}` };
+    return { text: `Switched to tab ${args.index}: ${redactInventoryUrl(s.page.url())}` };
   } else if (act === "close") {
     if (pages.length === 1) {
       throw new Error("Cannot close the last tab");

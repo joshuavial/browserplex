@@ -188,7 +188,7 @@ See [`docs/tauri.md`](docs/tauri.md) for the full command set and caveats. In br
 | Tool | Description |
 |------|-------------|
 | `session_create` | Create a named browser session |
-| `session_list` | List all active sessions |
+| `session_list` | List all active sessions (URLs redacted to origin + path) |
 | `session_destroy` | Close and cleanup a session |
 
 ### Navigation
@@ -226,7 +226,7 @@ See [`docs/tauri.md`](docs/tauri.md) for the full command set and caveats. In br
 | `browser_network_requests` | Get network requests |
 | `browser_downloads` | List downloads captured by the session |
 | `browser_save_download` | Save a captured download to an absolute path |
-| `browser_tabs` | List, create, switch, or close tabs |
+| `browser_tabs` | List, create, switch, or close tabs (tab listings redact URLs to origin + path) |
 
 ## Example Usage
 

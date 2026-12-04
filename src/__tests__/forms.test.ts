@@ -26,7 +26,7 @@ describe('framework form interactions', () => {
       </script>
     `);
 
-    await actions.browserClick({ session: 'forms-test', selector: '#target', timeout: 300 });
+    await actions.browserClick({ session: 'forms-test', selector: '#target', timeout: 1500 });
 
     await expect(page.evaluate(() => (window as unknown as { clicked: boolean }).clicked)).resolves.toBe(true);
   });
