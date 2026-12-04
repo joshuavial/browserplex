@@ -51,6 +51,10 @@ function realFirefoxSession(s: BrowserSession) {
   return s.type === "real-firefox" ? s.realFirefox : undefined;
 }
 
+function realChromeSession(s: BrowserSession) {
+  return s.type === "real-chrome" ? s.realChrome : undefined;
+}
+
 function rejectRealFirefoxFrame(frame: string[] | undefined): void {
   if (frame && frame.length > 0) {
     throw new Error("iframe --frame scoping is not supported for real-firefox sessions");
@@ -165,17 +169,21 @@ export async function sessionCreate(args: {
   windowTitle?: string;
   windowOwner?: string;
   startupTimeoutMs?: number;
-  // real-firefox attachment options
+  // real-firefox / real-chrome attachment options
   remoteDebuggingPort?: number;
   firefoxProfile?: string;
   firefoxApp?: string;
+  chromeUserDataDir?: string;
   relaunch?: boolean;
   wsUrl?: string;
 }): Promise<ActionResult> {
   const browserType = args.type ?? defaultBrowserType();
   // All browser types default to headless; `headed` (or headless:false) opts into a visible window.
-  // Electron always opens a real window regardless; real-firefox attaches to a running Firefox.
-  const useHeadless = browserType === "electron" || browserType === "real-firefox" ? false : resolveHeadless(args);
+  // Electron always opens a real window regardless; real-firefox / real-chrome attach to a running browser.
+  const useHeadless =
+    browserType === "electron" || browserType === "real-firefox" || browserType === "real-chrome"
+      ? false
+      : resolveHeadless(args);
   const launch =
     browserType === "chromium"
       ? { args: args.browserArgs }
@@ -201,12 +209,26 @@ export async function sessionCreate(args: {
           wsUrl: args.wsUrl,
           startupTimeoutMs: args.startupTimeoutMs,
         }
+      : browserType === "real-chrome"
+      ? {
+          port: args.remoteDebuggingPort,
+          userDataDir: args.chromeUserDataDir,
+          relaunch: args.relaunch,
+          wsUrl: args.wsUrl,
+          startupTimeoutMs: args.startupTimeoutMs,
+        }
       : undefined;
   const created = await sessionManager.create(args.name, browserType, useHeadless, launch);
   if (browserType === "real-firefox" && created.realFirefox) {
     return {
       text: `Created real-firefox session '${args.name}' (attached to ${created.realFirefox.wsUrl})`,
       data: { name: args.name, type: browserType, wsUrl: created.realFirefox.wsUrl },
+    };
+  }
+  if (browserType === "real-chrome" && created.realChrome) {
+    return {
+      text: `Created real-chrome session '${args.name}' (attached to ${created.realChrome.wsUrl})`,
+      data: { name: args.name, type: browserType, wsUrl: created.realChrome.wsUrl },
     };
   }
   return { text: `Created ${browserType} session '${args.name}'${useHeadless ? "" : " (headed)"}` };
@@ -245,9 +267,9 @@ export async function storageSave(args: {
   name?: string;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  if (s.type === "real-firefox") {
+  if (s.type === "real-firefox" || s.type === "real-chrome") {
     throw new Error(
-      "storage_save is not supported for real-firefox sessions (real-firefox never exports or stores cookies, storage state, or credentials)",
+      `storage_save is not supported for ${s.type} sessions (${s.type} never exports or stores cookies, storage state, or credentials)`,
     );
   }
   requirePageBacked(s, "storage_save");
@@ -268,9 +290,9 @@ export async function storageLoad(args: {
   if (browserType === "tauri") {
     throw new Error("storage_load is not supported for tauri sessions");
   }
-  if (browserType === "real-firefox") {
+  if (browserType === "real-firefox" || browserType === "real-chrome") {
     throw new Error(
-      "storage_load is not supported for real-firefox sessions (real-firefox never imports or stores cookies, storage state, or credentials)",
+      `storage_load is not supported for ${browserType} sessions (${browserType} never imports or stores cookies, storage state, or credentials)`,
     );
   }
   const storage = args.storageName ?? "default";
@@ -325,6 +347,7 @@ export async function browserNavigate(args: { session: string; url: string }): P
   }
   requirePageBacked(s, "browser_navigate");
   await s.page.goto(args.url, { waitUntil: "domcontentloaded" });
+  if (s.type === "real-chrome") s.refMap = {};
   return { text: `Navigated to ${args.url}` };
 }
 
@@ -338,6 +361,7 @@ export async function browserNavigateBack(args: { session: string }): Promise<Ac
   }
   requirePageBacked(s, "browser_navigate_back");
   await s.page.goBack();
+  if (s.type === "real-chrome") s.refMap = {};
   return { text: `Navigated back to ${s.page.url()}` };
 }
 
@@ -688,8 +712,33 @@ export async function browserScroll(args: {
     const locator = getLocator(s, args.selector, frame);
     await withFriendlyError(args.selector, () => locator.hover({ timeout: t }));
   }
+  const readWindowScroll = () =>
+    s.page.evaluate(() => ({ scrollX: window.scrollX, scrollY: window.scrollY }));
+  const beforePos = s.type === "real-chrome" ? await readWindowScroll() : undefined;
   await s.page.mouse.wheel(deltaX, deltaY);
-  const pos = await s.page.evaluate(() => ({ scrollX: window.scrollX, scrollY: window.scrollY }));
+  let pos = await readWindowScroll();
+  if (
+    s.type === "real-chrome" &&
+    beforePos &&
+    !args.selector &&
+    (deltaX !== 0 || deltaY !== 0)
+  ) {
+    // Stock Chrome uses threaded/smooth compositor scrolling by default; wait briefly for
+    // Blink's scroll offset to advance and settle before reporting the final coordinates.
+    let prev = pos;
+    let moved = pos.scrollX !== beforePos.scrollX || pos.scrollY !== beforePos.scrollY;
+    for (let i = 0; i < 15; i++) {
+      await new Promise((r) => setTimeout(r, 30));
+      pos = await readWindowScroll();
+      if (pos.scrollX !== beforePos.scrollX || pos.scrollY !== beforePos.scrollY) {
+        if (moved && pos.scrollX === prev.scrollX && pos.scrollY === prev.scrollY) {
+          break;
+        }
+        moved = true;
+      }
+      prev = pos;
+    }
+  }
   return {
     text: `Scrolled (${deltaX}, ${deltaY}) to (${pos.scrollX}, ${pos.scrollY})${frameNote(frame)}`,
     data: { deltaX, deltaY, scrollX: pos.scrollX, scrollY: pos.scrollY },
@@ -878,6 +927,9 @@ export async function browserEvaluate(args: { session: string; script: string })
 export async function electronEvaluate(args: { session: string; script: string }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
   requirePageBacked(s, "electron_evaluate");
+  if (s.type === "real-chrome") {
+    throw new Error("electron_evaluate is not supported for real-chrome sessions");
+  }
   if (s.type !== "electron") {
     throw new Error(`Session '${args.session}' is not an electron session (type: ${s.type})`);
   }
@@ -895,6 +947,11 @@ export async function browserResize(args: {
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
   requirePageBacked(s, "browser_resize");
+  if (s.type === "real-chrome") {
+    throw new Error(
+      "browser_resize is not supported for real-chrome sessions (refusing to resize the user's Chrome window)",
+    );
+  }
   await s.page.setViewportSize({ width: args.width, height: args.height });
   return { text: `Resized viewport to ${args.width}x${args.height}` };
 }
@@ -972,6 +1029,11 @@ export async function browserDownloads(args: {
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
   requirePageBacked(s, "browser_downloads");
+  if (s.type === "real-chrome") {
+    throw new Error(
+      "browser_downloads is not supported for real-chrome sessions (real-chrome leaves Chrome's native download settings untouched)",
+    );
+  }
   const downloads = [...s.downloads];
   if (args.clear) {
     s.downloads.length = 0;
@@ -996,6 +1058,11 @@ export async function browserSaveDownload(args: {
   }
   const s = sessionManager.getOrThrow(args.session);
   requirePageBacked(s, "browser_save_download");
+  if (s.type === "real-chrome") {
+    throw new Error(
+      "browser_save_download is not supported for real-chrome sessions (real-chrome leaves Chrome's native download settings untouched)",
+    );
+  }
   const record = args.id
     ? s.downloads.find((download) => download.id === args.id)
     : s.downloads.at(-1);
@@ -1020,6 +1087,15 @@ export async function browserTabs(args: {
   const rf = realFirefoxSession(s);
   if (rf) {
     const res = await rf.tabs({ action: args.action, index: args.index, url: args.url });
+    if (args.action && args.action !== "list") {
+      s.refMap = {};
+    }
+    return res;
+  }
+  const rc = realChromeSession(s);
+  if (rc) {
+    const res = await rc.tabs({ action: args.action, index: args.index, url: args.url });
+    s.page = rc.currentPage();
     if (args.action && args.action !== "list") {
       s.refMap = {};
     }

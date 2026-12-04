@@ -21,10 +21,12 @@ describe('MCP session_create schema', () => {
     expect(serverSource).toContain('startupTimeoutMs: z.number().optional()');
   });
 
-  it('exposes real-firefox options, browser_text, and browser_scroll', () => {
+  it('exposes real-firefox and real-chrome options, browser_text, and browser_scroll', () => {
     expect(serverSource).toContain('"real-firefox"');
+    expect(serverSource).toContain('"real-chrome"');
     expect(serverSource).toContain('remoteDebuggingPort: z.number().optional()');
     expect(serverSource).toContain('firefoxProfile: z.string().optional()');
+    expect(serverSource).toContain('chromeUserDataDir: z.string().optional()');
     expect(serverSource).toContain('relaunch: z.boolean().optional()');
     expect(serverSource).toContain('"browser_text"');
     expect(serverSource).toContain('"browser_scroll"');

@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Added
+- **`real-chrome` session type (`bp session create <name> --browser real-chrome` / MCP `type="real-chrome"`):**
+  attaches to a running Google Chrome instance on `127.0.0.1` over CDP via `DevToolsActivePort` (written by
+  Chrome 144+'s `chrome://inspect/#remote-debugging` toggle) or `--remote-debugging-port`, opens `bp`'s tabs
+  strictly in the background (`Target.createTarget` with `background: true`), reuses Playwright `Page` actions,
+  isolates `tabs`/`console`/`network` from pre-existing user tabs, rejects `storage save`/`load`, and closes
+  only `bp`-opened tabs on `session destroy` without quitting or relaunching Chrome.
 - **`bp emulate-media --color-scheme dark|light|no-preference|system`** (MCP `browser_emulate_media`):
   calls Playwright `page.emulateMedia` on the session's current page without a new context or
   navigation. `system` clears the emulation so the page follows the OS appearance.

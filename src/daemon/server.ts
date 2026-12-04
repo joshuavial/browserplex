@@ -130,7 +130,11 @@ async function handleRequest(line: string): Promise<DaemonResponse> {
     } finally {
       if (target) sessionManager.touch(target);
     }
-    if ((req.tool === "session_create" || req.tool === "storage_load") && req.args?.type !== "real-firefox") {
+    if (
+      (req.tool === "session_create" || req.tool === "storage_load") &&
+      req.args?.type !== "real-firefox" &&
+      req.args?.type !== "real-chrome"
+    ) {
       await recordChildren();
     }
     return {
