@@ -190,7 +190,7 @@ export function formatDuration(ms: number): string {
 }
 
 export async function sessionList(): Promise<ActionResult> {
-  const sessions = sessionManager.list().map((s) => ({ ...s, url: redactInventoryUrl(s.url) }));
+  const sessions = sessionManager.list();
   if (sessions.length === 0) {
     return { text: "No active sessions", data: [] };
   }

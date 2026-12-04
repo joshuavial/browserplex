@@ -78,6 +78,8 @@ describe('inventory URL redaction in session and tab listings', () => {
     const nav = await browserNavigate({ session: 'oauth-lane', url: fullUrl });
     expect(nav.text).toBe(`Navigated to ${fullUrl}`);
 
+    expect(sessionManager.list()[0]?.url).toBe(expectedRedacted);
+
     const listed = await sessionList();
     expect(listed.text).toContain(`oauth-lane (chromium, idle `);
     expect(listed.text).toContain(`: ${expectedRedacted}`);
