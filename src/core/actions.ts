@@ -130,11 +130,20 @@ async function submitFromFocusedControl(locator: ReturnType<typeof getLocator>, 
   if (!hasForm) return;
 
   await new Promise((resolve) => setTimeout(resolve, 25));
-  const submitted = await locator.evaluate((element, submitToken) => {
-    const state = (window as unknown as Record<string, boolean>)[submitToken] === true;
-    delete (window as unknown as Record<string, boolean>)[submitToken];
-    return state;
-  }, token);
+  let submitted: boolean;
+  try {
+    submitted = await locator.evaluate(
+      (element, submitToken) => {
+        const state = (window as unknown as Record<string, boolean>)[submitToken] === true;
+        delete (window as unknown as Record<string, boolean>)[submitToken];
+        return state;
+      },
+      token,
+      { timeout: 1000 },
+    );
+  } catch {
+    return; // the control is gone: Enter submitted the form and the page navigated away
+  }
 
   if (submitted) return;
 

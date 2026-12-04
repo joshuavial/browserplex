@@ -20,6 +20,8 @@
   Page-driving commands (`navigate`, `snapshot`, `eval`) continue to return the full URL.
 
 ### Fixed
+- `bp type --submit` no longer times out with "Timeout waiting for <selector>" when Enter submits the form and
+  the page navigates away before bp checks whether the submit fired.
 - **Drain `bp` CLI stdout/stderr before exit:** piped `bp` output larger than the 64 KiB OS pipe
   buffer (e.g. a 200 KB `bp eval` string) now flushes completely instead of truncating silently at
   65,536 bytes, and daemon IPC requests/responses exceeding `MAX_LINE_BYTES` (16 MiB) fail loudly

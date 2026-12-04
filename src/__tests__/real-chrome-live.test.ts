@@ -159,7 +159,8 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
       <div id="shadow-host"></div>
       <script>
         document.getElementById("shadow-host").attachShadow({ mode: "open" }).innerHTML =
-          '<form target="_blank" action="/second" method="get"><button id="shadow-submit">Shadow Report</button></form>';
+          '<form target="_blank" action="/second" method="get"><button id="shadow-submit">Shadow Report</button></form>' +
+          '<form target="_blank" action="/second" method="get"><input id="shadow-q" name="q"></form>';
       </script>
       <div style="margin-top:1800px;" id="bottom-marker">Bottom of feed</div>
     </main>
@@ -359,6 +360,14 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     await actions.browserWaitFor({ session: "live-chrome", selector: "#bottom-marker", state: "detached" });
     const afterFormSubmitTitle = await actions.browserEvaluate({ session: "live-chrome", script: "document.title" });
     expect(afterFormSubmitTitle.data).toBe("Second Chrome Tab");
+    expect((await queryChromeTargets(cdpWsUrl)).filter((t) => t.type === "page")).toHaveLength(2);
+    await actions.browserNavigate({ session: "live-chrome", url: feedUrl });
+
+    // Enter in a button-less form inside a shadow root (implicit submission, no click).
+    await actions.browserType({ session: "live-chrome", selector: "#shadow-q", text: "cats", submit: true });
+    await actions.browserWaitFor({ session: "live-chrome", selector: "#bottom-marker", state: "detached" });
+    const afterShadowEnterTitle = await actions.browserEvaluate({ session: "live-chrome", script: "document.title" });
+    expect(afterShadowEnterTitle.data).toBe("Second Chrome Tab");
     expect((await queryChromeTargets(cdpWsUrl)).filter((t) => t.type === "page")).toHaveLength(2);
     await actions.browserNavigate({ session: "live-chrome", url: feedUrl });
 

@@ -144,6 +144,22 @@ const OWNED_TAB_POPUP_GUARD_SCRIPT = `(() => {
     true,
   );
 
+  // Enter in a form with no submit button submits without a click; keydown is composed, so this
+  // reaches forms inside shadow roots too.
+  window.addEventListener(
+    "keydown",
+    (ev) => {
+      if (ev.key !== "Enter") return;
+      coerceBaseTargets();
+      const path = typeof ev.composedPath === "function" ? ev.composedPath() : [ev.target];
+      const form = path[0] && path[0].form;
+      if (form && typeof form.getAttribute === "function" && !isSameTabTarget(form.getAttribute("target"))) {
+        form.setAttribute("target", "_self");
+      }
+    },
+    true,
+  );
+
   window.addEventListener(
     "auxclick",
     (ev) => {
