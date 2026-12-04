@@ -42,6 +42,8 @@ export interface RealFirefoxDeps {
   firefoxProfilesRoot?: string;
   /** Return PIDs of running user Firefox main processes (no args/env read). */
   findRunningFirefoxPids?: (firefoxApp: string) => Promise<number[]>;
+  /** Return PIDs holding the lock on a specific Firefox profile directory (no args/env read). */
+  findProfileOwnerPids?: (profileDir: string, candidatePids?: number[]) => Promise<number[]>;
   /** Request a native graceful application quit (preserving sessionstore) for a running Firefox PID. */
   requestGracefulQuit?: (pid: number) => Promise<void>;
   /** Check whether a PID is still alive. */
@@ -240,6 +242,29 @@ async function readProfileBidiEndpoint(profileDir: string): Promise<{ wsUrl: str
   return null;
 }
 
+async function listKnownProfileDirs(profilesRoot: string): Promise<string[]> {
+  let profileDirs: string[] = [];
+  try {
+    const ini = await fs.readFile(path.join(profilesRoot, "profiles.ini"), "utf8");
+    profileDirs = parseProfilesIni(ini, profilesRoot);
+  } catch {
+    // profiles.ini may not exist
+  }
+  try {
+    const profilesSubdir = path.join(profilesRoot, "Profiles");
+    const entries = await fs.readdir(profilesSubdir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        const full = path.resolve(profilesSubdir, entry.name);
+        if (!profileDirs.includes(full)) profileDirs.push(full);
+      }
+    }
+  } catch {
+    // Profiles subdir may not exist
+  }
+  return profileDirs;
+}
+
 /**
  * Discover candidate loopback BiDi WebSocket URLs from an explicit option, a Firefox profile,
  * or Firefox's profiles.ini directory.
@@ -264,25 +289,7 @@ export async function discoverBidiWsUrls(
     return candidates.map((c) => c.wsUrl);
   }
 
-  let profileDirs: string[] = [];
-  try {
-    const ini = await fs.readFile(path.join(profilesRoot, "profiles.ini"), "utf8");
-    profileDirs = parseProfilesIni(ini, profilesRoot);
-  } catch {
-    // profiles.ini may not exist
-  }
-  try {
-    const profilesSubdir = path.join(profilesRoot, "Profiles");
-    const entries = await fs.readdir(profilesSubdir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        const full = path.resolve(profilesSubdir, entry.name);
-        if (!profileDirs.includes(full)) profileDirs.push(full);
-      }
-    }
-  } catch {
-    // Profiles subdir may not exist
-  }
+  const profileDirs = await listKnownProfileDirs(profilesRoot);
 
   for (const dir of profileDirs) {
     const found = await readProfileBidiEndpoint(dir);
@@ -345,6 +352,111 @@ function defaultIsPidAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Determine which running PID(s) hold the lock on a specific Firefox profile directory,
+ * using `lsof -n -P -w -a -p <candidatePids> -t <profileDir>/.parentlock` (and Linux `lock`
+ * symlink fallback). Restricting `lsof` to `-p <candidatePids>` avoids a full-system macOS
+ * `lsof` scan (~15-30s) and completes in <100ms while outputting ONLY numeric PIDs — never
+ * reading process arguments or environment variables.
+ */
+export async function defaultFindProfileOwnerPids(
+  profileDir: string,
+  candidatePids?: number[],
+): Promise<number[]> {
+  const realDir = await fs.realpath(profileDir).catch(() => path.resolve(profileDir));
+  const parentLockPath = path.join(realDir, ".parentlock");
+  const pids = new Set<number>();
+
+  const hasParentLock = await fs
+    .access(parentLockPath)
+    .then(() => true)
+    .catch(() => false);
+
+  if (hasParentLock) {
+    const pidsToCheck =
+      candidatePids ?? (await defaultFindRunningFirefoxPids(DEFAULT_FIREFOX_APP_MAC).catch(() => []));
+    if (pidsToCheck.length > 0) {
+      const validPids = pidsToCheck.filter((p) => Number.isInteger(p) && p > 0);
+      if (validPids.length > 0) {
+        const lsofOut = await new Promise<string>((resolve) => {
+          execFile(
+            "lsof",
+            ["-n", "-P", "-w", "-a", "-p", validPids.join(","), "-t", parentLockPath],
+            { timeout: 10_000 },
+            (_err, stdout) => {
+              resolve(stdout || "");
+            },
+          );
+        });
+        for (const tok of lsofOut.trim().split(/\s+/)) {
+          const pid = Number(tok);
+          if (Number.isInteger(pid) && pid > 0 && defaultIsPidAlive(pid)) {
+            pids.add(pid);
+          }
+        }
+      }
+    } else if (candidatePids === undefined) {
+      const lsofOut = await new Promise<string>((resolve) => {
+        execFile("lsof", ["-n", "-P", "-w", "-t", parentLockPath], { timeout: 30_000 }, (_err, stdout) => {
+          resolve(stdout || "");
+        });
+      });
+      for (const tok of lsofOut.trim().split(/\s+/)) {
+        const pid = Number(tok);
+        if (Number.isInteger(pid) && pid > 0 && defaultIsPidAlive(pid)) {
+          pids.add(pid);
+        }
+      }
+    }
+  }
+
+  if (pids.size === 0) {
+    try {
+      const linkTarget = await fs.readlink(path.join(realDir, "lock"));
+      const m = /:\+(\d+)$/.exec(linkTarget);
+      if (m) {
+        const pid = Number(m[1]);
+        if (
+          Number.isInteger(pid) &&
+          pid > 0 &&
+          defaultIsPidAlive(pid) &&
+          (candidatePids === undefined || candidatePids.includes(pid))
+        ) {
+          pids.add(pid);
+        }
+      }
+    } catch {
+      // No `lock` symlink
+    }
+  }
+
+  return Array.from(pids);
+}
+
+/**
+ * Arm Firefox's built-in one-shot session restoration (`browser.sessionstore.resume_session_once`)
+ * in `<profileDir>/prefs.js` right after a clean quit when `sessionstore.jsonlz4` is present.
+ * Firefox restores open windows/tabs once on the next launch even when `browser.startup.page` is 1
+ * (the default homepage mode), and automatically resets `resume_session_once` back to false.
+ */
+export async function armOneShotSessionRestore(profileDir: string): Promise<void> {
+  const hasSavedSession = await fs
+    .access(path.join(profileDir, "sessionstore.jsonlz4"))
+    .then(() => true)
+    .catch(() =>
+      fs
+        .access(path.join(profileDir, "sessionstore-backups", "recovery.jsonlz4"))
+        .then(() => true)
+        .catch(() => false),
+    );
+  if (!hasSavedSession) return;
+  await fs.appendFile(
+    path.join(profileDir, "prefs.js"),
+    '\nuser_pref("browser.sessionstore.resume_session_once", true);\n',
+    "utf8",
+  );
 }
 
 const MACOS_QUIT_HELPER_SWIFT = [
@@ -826,12 +938,20 @@ export const IN_PAGE_ARIA_HELPERS = `
       if (!root) return { element: null, count: 0 };
       const expectedName = spec.name || "";
       const matches = [];
-      walkAccessibleTree(root, { interactive: false, compact: false, maxDepth: null }, ({ el, role, name, shouldHaveRef }) => {
-        if (!shouldHaveRef) return;
-        if (role === spec.role && name === expectedName) {
-          matches.push(el);
-        }
-      });
+      walkAccessibleTree(
+        root,
+        {
+          interactive: Boolean(spec.interactive),
+          compact: Boolean(spec.compact),
+          maxDepth: typeof spec.maxDepth === "number" ? spec.maxDepth : null,
+        },
+        ({ el, role, name, shouldHaveRef, isParagraph }) => {
+          if (isParagraph || !shouldHaveRef) return;
+          if (role === spec.role && name === expectedName) {
+            matches.push(el);
+          }
+        },
+      );
       const idx = typeof spec.nth === "number" ? spec.nth : 0;
       return { element: matches[idx] || null, count: matches.length };
     }
@@ -848,14 +968,20 @@ interface TargetSpec {
   name?: string;
   nth?: number;
   scopeSelector?: string;
+  interactive?: boolean;
+  compact?: boolean;
+  maxDepth?: number;
 }
 
-function resolveTargetSpec(selector: string, refMap?: RefMap): TargetSpec {
+function resolveTargetSpec(selector: string, refMap?: RefMap, currentContext?: string): TargetSpec {
   const ref = parseRef(selector);
   if (ref) {
     const entry = refMap?.[ref];
     if (!entry) {
       throw new Error(`Ref '${selector}' not found. Run browser_snapshot first to get current refs.`);
+    }
+    if (entry.context && currentContext && entry.context !== currentContext) {
+      throw new Error(`Ref '${selector}' was captured on a different tab. Run browser_snapshot on the current tab first.`);
     }
     return {
       kind: "ref",
@@ -864,6 +990,9 @@ function resolveTargetSpec(selector: string, refMap?: RefMap): TargetSpec {
       name: entry.name,
       nth: entry.nth,
       scopeSelector: entry.scopeSelector,
+      interactive: entry.interactive,
+      compact: entry.compact,
+      maxDepth: entry.maxDepth,
     };
   }
   return { kind: "css", selector };
@@ -941,6 +1070,7 @@ export async function connectRealFirefox(
   const startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
   const profilesRoot = deps.firefoxProfilesRoot ?? defaultFirefoxProfilesRoot();
   const findRunningPids = deps.findRunningFirefoxPids ?? defaultFindRunningFirefoxPids;
+  const findProfileOwnerPids = deps.findProfileOwnerPids ?? defaultFindProfileOwnerPids;
   const requestGracefulQuit = deps.requestGracefulQuit ?? defaultRequestGracefulQuit;
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   const startFirefoxBg = deps.startFirefoxBackground ?? defaultStartFirefoxBackground;
@@ -961,45 +1091,121 @@ export async function connectRealFirefox(
   let connected = await tryCandidates();
 
   if (!connected) {
-    const runningPids = await findRunningPids(firefoxApp).catch(() => [] as number[]);
-    for (const pid of runningPids) protectedRealFirefoxPids.add(pid);
+    const allFirefoxPids = await findRunningPids(firefoxApp).catch(() => [] as number[]);
+    for (const pid of allFirefoxPids) protectedRealFirefoxPids.add(pid);
 
-    if (!options.relaunch) {
-      throw buildMissingPortError(options.sessionName ?? "firefox", runningPids.length > 0, firefoxApp);
-    }
+    if (options.profileDir) {
+      const resolvedProfileDir = path.resolve(options.profileDir);
+      const profileOwnerPids = await findProfileOwnerPids(resolvedProfileDir, allFirefoxPids).catch(
+        () => [] as number[],
+      );
+      for (const pid of profileOwnerPids) protectedRealFirefoxPids.add(pid);
 
-    // Explicit --relaunch requested by caller: quit running Firefox via native graceful quit
-    // so sessionstore writes cleanly, then start Firefox inactive in the background with BiDi port.
-    if (runningPids.length > 0) {
-      for (const pid of runningPids) {
-        await requestGracefulQuit(pid);
+      if (!options.relaunch) {
+        throw buildMissingPortError(options.sessionName ?? "firefox", profileOwnerPids.length > 0, firefoxApp);
       }
-      const quitDeadline = Date.now() + startupTimeoutMs;
-      while (Date.now() < quitDeadline) {
-        if (runningPids.every((pid) => !isPidAlive(pid))) break;
-        await sleep(150);
-      }
-      if (runningPids.some((pid) => isPidAlive(pid))) {
+      if (profileOwnerPids.length > 1) {
         throw new Error(
-          `Timed out waiting for Firefox (pid ${runningPids.join(", ")}) to quit cleanly during --relaunch. ` +
-            `Close any unsaved-work prompt in Firefox and retry.`,
+          `Refusing --relaunch for profile '${resolvedProfileDir}': multiple processes (${profileOwnerPids.join(", ")}) hold its lock.`,
         );
       }
-      for (const pid of runningPids) protectedRealFirefoxPids.delete(pid);
-    }
 
-    const targetPort = options.port ?? DEFAULT_BIDI_PORT;
-    await startFirefoxBg(firefoxApp, targetPort, options.profileDir);
+      if (profileOwnerPids.length === 1) {
+        const targetPid = profileOwnerPids[0];
+        await requestGracefulQuit(targetPid);
+        const quitDeadline = Date.now() + startupTimeoutMs;
+        while (Date.now() < quitDeadline && isPidAlive(targetPid)) {
+          await sleep(150);
+        }
+        if (isPidAlive(targetPid)) {
+          throw new Error(
+            `Timed out waiting for Firefox (pid ${targetPid}) to quit cleanly during --relaunch. ` +
+              `Close any unsaved-work prompt in Firefox and retry.`,
+          );
+        }
+        protectedRealFirefoxPids.delete(targetPid);
+      }
 
-    const startDeadline = Date.now() + startupTimeoutMs;
-    while (Date.now() < startDeadline && !connected) {
-      await sleep(200);
-      connected = await tryCandidates();
-    }
-    if (!connected) {
-      throw new Error(
-        `Relaunched Firefox with --remote-debugging-port ${targetPort}, but WebDriver BiDi did not become reachable on 127.0.0.1 within ${startupTimeoutMs}ms.`,
-      );
+      await armOneShotSessionRestore(resolvedProfileDir);
+      const targetPort = options.port ?? DEFAULT_BIDI_PORT;
+      await startFirefoxBg(firefoxApp, targetPort, resolvedProfileDir);
+
+      const startDeadline = Date.now() + startupTimeoutMs;
+      while (Date.now() < startDeadline && !connected) {
+        await sleep(200);
+        connected = await tryCandidates();
+      }
+      if (!connected) {
+        throw new Error(
+          `Relaunched Firefox profile '${resolvedProfileDir}' with --remote-debugging-port ${targetPort}, ` +
+            `but WebDriver BiDi did not become reachable on 127.0.0.1 within ${startupTimeoutMs}ms.`,
+        );
+      }
+    } else {
+      if (!options.relaunch) {
+        throw buildMissingPortError(options.sessionName ?? "firefox", allFirefoxPids.length > 0, firefoxApp);
+      }
+
+      const knownProfiles = await listKnownProfileDirs(profilesRoot);
+      let restoreProfileDir: string | undefined;
+
+      if (allFirefoxPids.length > 0) {
+        if (allFirefoxPids.length > 1) {
+          throw new Error(
+            `Refusing --relaunch because multiple Firefox instances are running (pids: ${allFirefoxPids.join(", ")}). ` +
+              `Pass --firefox-profile <dir> to select which profile to relaunch without closing unrelated profiles.`,
+          );
+        }
+
+        const solePid = allFirefoxPids[0];
+        const matchingProfiles: string[] = [];
+        for (const dir of knownProfiles) {
+          const owners = await findProfileOwnerPids(dir, allFirefoxPids).catch(() => [] as number[]);
+          if (owners.includes(solePid)) {
+            matchingProfiles.push(dir);
+          }
+        }
+        if (matchingProfiles.length !== 1) {
+          throw new Error(
+            `Refusing --relaunch because running Firefox (pid ${solePid}) could not be uniquely matched to a profile in '${profilesRoot}' ` +
+              `(matched ${matchingProfiles.length}). Pass --firefox-profile <dir> to target that profile explicitly.`,
+          );
+        }
+        restoreProfileDir = matchingProfiles[0];
+
+        await requestGracefulQuit(solePid);
+        const quitDeadline = Date.now() + startupTimeoutMs;
+        while (Date.now() < quitDeadline && isPidAlive(solePid)) {
+          await sleep(150);
+        }
+        if (isPidAlive(solePid)) {
+          throw new Error(
+            `Timed out waiting for Firefox (pid ${solePid}) to quit cleanly during --relaunch. ` +
+              `Close any unsaved-work prompt in Firefox and retry.`,
+          );
+        }
+        protectedRealFirefoxPids.delete(solePid);
+      } else if (knownProfiles.length === 1) {
+        restoreProfileDir = knownProfiles[0];
+      }
+
+      if (restoreProfileDir) {
+        await armOneShotSessionRestore(restoreProfileDir);
+      }
+
+      const targetPort = options.port ?? DEFAULT_BIDI_PORT;
+      await startFirefoxBg(firefoxApp, targetPort, undefined);
+
+      const startDeadline = Date.now() + startupTimeoutMs;
+      while (Date.now() < startDeadline && !connected) {
+        await sleep(200);
+        connected = await tryCandidates();
+      }
+      if (!connected) {
+        throw new Error(
+          `Relaunched Firefox with --remote-debugging-port ${targetPort}, but WebDriver BiDi did not become reachable on 127.0.0.1 within ${startupTimeoutMs}ms.`,
+        );
+      }
     }
   }
 
@@ -1194,9 +1400,10 @@ export async function connectRealFirefox(
     });
   }
 
+  const handshakeTimeoutMs = Math.max(DEFAULT_COMMAND_TIMEOUT_MS, startupTimeoutMs);
   let sessionId = "";
   try {
-    const newSession = await sendInternal("session.new", { capabilities: {} }, 10_000);
+    const newSession = await sendInternal("session.new", { capabilities: {} }, handshakeTimeoutMs);
     sessionId = typeof newSession.sessionId === "string" ? newSession.sessionId : "";
     const caps = newSession.capabilities as Record<string, unknown> | undefined;
     const mozPid = Number(caps?.["moz:processID"]);
@@ -1205,7 +1412,7 @@ export async function connectRealFirefox(
     }
 
     // Open a dedicated background tab so bp never overwrites or steals focus from the user's current tab.
-    const ctx = await createOwnedBackgroundTab(10_000);
+    const ctx = await createOwnedBackgroundTab(handshakeTimeoutMs);
     activeContext = ctx;
     await subscribeOwnedContext(ctx);
   } catch (err) {
@@ -1221,14 +1428,19 @@ export async function connectRealFirefox(
     throw err;
   }
 
-  async function callInPage<T>(functionDeclaration: string, args: unknown[] = [], timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS): Promise<T> {
+  async function callInPage<T>(
+    targetCtx: string,
+    functionDeclaration: string,
+    args: unknown[] = [],
+    timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
+  ): Promise<T> {
     const bidiArgs = args.map((arg) => toBidiLocalValue(arg));
     const res = await send(
       "script.callFunction",
       {
         functionDeclaration,
         arguments: bidiArgs,
-        target: { context: activeContext },
+        target: { context: targetCtx },
         awaitPromise: true,
         resultOwnership: "none",
       },
@@ -1242,11 +1454,12 @@ export async function connectRealFirefox(
   }
 
   async function locateVisiblePoint(
+    targetCtx: string,
     selector: string,
     refMap: RefMap,
     timeoutMs: number,
   ): Promise<{ x: number; y: number; valueLength: number; tagName: string }> {
-    const spec = resolveTargetSpec(selector, refMap);
+    const spec = resolveTargetSpec(selector, refMap, targetCtx);
     const deadline = Date.now() + timeoutMs;
     let lastReason = "not found";
 
@@ -1258,6 +1471,7 @@ export async function connectRealFirefox(
         valueLength?: number;
         tagName?: string;
       }>(
+        targetCtx,
         `(spec) => {
           ${IN_PAGE_ARIA_HELPERS}
           const found = findByRefOrSelector(spec);
@@ -1310,17 +1524,18 @@ export async function connectRealFirefox(
     );
   }
 
-  async function refreshActiveUrl(): Promise<string> {
+  async function refreshContextUrl(targetCtx: string): Promise<string> {
     try {
-      const tree = await send("browsingContext.getTree", { root: activeContext, maxDepth: 0 }, 5_000);
+      const tree = await send("browsingContext.getTree", { root: targetCtx, maxDepth: 0 }, 5_000);
       const contexts = tree.contexts as Array<{ url?: string }> | undefined;
-      if (contexts?.[0]?.url) {
-        activeUrl = contexts[0].url;
+      const resolvedUrl = contexts?.[0]?.url;
+      if (resolvedUrl && activeContext === targetCtx) {
+        activeUrl = resolvedUrl;
       }
+      return resolvedUrl ?? activeUrl;
     } catch {
-      // Keep last known activeUrl
+      return activeUrl;
     }
-    return activeUrl;
   }
 
   return {
@@ -1333,30 +1548,35 @@ export async function connectRealFirefox(
     send,
 
     async navigate(url: string): Promise<{ url: string }> {
+      const ctx = activeContext;
       const res = await send("browsingContext.navigate", {
-        context: activeContext,
+        context: ctx,
         url,
         wait: "interactive",
       });
-      activeUrl = typeof res.url === "string" ? res.url : url;
-      return { url: activeUrl };
+      const finalUrl = typeof res.url === "string" ? res.url : url;
+      if (activeContext === ctx) activeUrl = finalUrl;
+      return { url: finalUrl };
     },
 
     async navigateBack(): Promise<{ url: string }> {
+      const ctx = activeContext;
       await send("browsingContext.traverseHistory", {
-        context: activeContext,
+        context: ctx,
         delta: -1,
       });
-      const url = await refreshActiveUrl();
+      const url = await refreshContextUrl(ctx);
       return { url };
     },
 
     async getText(selector?: string, refMap?: RefMap, timeoutMs = 5_000): Promise<{ title: string; url: string; text: string }> {
+      const ctx = activeContext;
       if (selector) {
-        const spec = resolveTargetSpec(selector, refMap);
+        const spec = resolveTargetSpec(selector, refMap, ctx);
         const deadline = Date.now() + timeoutMs;
         while (Date.now() <= deadline) {
           const found = await callInPage<{ ok: boolean; title: string; url: string; text: string }>(
+            ctx,
             `(spec) => {
               ${IN_PAGE_ARIA_HELPERS}
               const { element } = findByRefOrSelector(spec);
@@ -1371,7 +1591,7 @@ export async function connectRealFirefox(
             [spec],
           );
           if (found.ok) {
-            activeUrl = found.url || activeUrl;
+            if (activeContext === ctx && found.url) activeUrl = found.url;
             return { title: found.title, url: found.url, text: found.text };
           }
           if (Date.now() + 100 > deadline) break;
@@ -1381,17 +1601,19 @@ export async function connectRealFirefox(
       }
 
       const pageInfo = await callInPage<{ title: string; url: string; text: string }>(
+        ctx,
         `() => ({
           title: document.title,
           url: location.href,
           text: document.body ? (document.body.innerText || "").trim() : "",
         })`,
       );
-      activeUrl = pageInfo.url || activeUrl;
+      if (activeContext === ctx && pageInfo.url) activeUrl = pageInfo.url;
       return pageInfo;
     },
 
     async snapshot(snapshotOpts = {}): Promise<RealFirefoxSnapshotResult> {
+      const ctx = activeContext;
       const scopeSelector = snapshotOpts.selector && snapshotOpts.selector.trim() ? snapshotOpts.selector.trim() : null;
       const res = await callInPage<{
         title: string;
@@ -1399,6 +1621,7 @@ export async function connectRealFirefox(
         tree: string;
         refs: RefMap;
       }>(
+        ctx,
         `(opts) => {
           ${IN_PAGE_ARIA_HELPERS}
           const root = resolveScopeRoot(opts.selector);
@@ -1423,6 +1646,9 @@ export async function connectRealFirefox(
             const entry = { role, nth };
             if (name) entry.name = name;
             if (opts.selector) entry.scopeSelector = opts.selector;
+            if (opts.interactive) entry.interactive = true;
+            if (opts.compact) entry.compact = true;
+            if (typeof opts.maxDepth === "number") entry.maxDepth = opts.maxDepth;
             refs[ref] = entry;
             return { ref, nth };
           }
@@ -1474,14 +1700,18 @@ export async function connectRealFirefox(
           },
         ],
       );
-      activeUrl = res.url || activeUrl;
+      for (const entry of Object.values(res.refs)) {
+        entry.context = ctx;
+      }
+      if (activeContext === ctx && res.url) activeUrl = res.url;
       return res;
     },
 
     async evaluate(script: string): Promise<unknown> {
+      const ctx = activeContext;
       const res = await send("script.evaluate", {
         expression: script,
-        target: { context: activeContext },
+        target: { context: ctx },
         awaitPromise: true,
         resultOwnership: "none",
       });
@@ -1493,11 +1723,12 @@ export async function connectRealFirefox(
     },
 
     async click(selector: string, refMap: RefMap, timeoutMs = 5_000): Promise<void> {
-      const { x, y } = await locateVisiblePoint(selector, refMap, timeoutMs);
+      const ctx = activeContext;
+      const { x, y } = await locateVisiblePoint(ctx, selector, refMap, timeoutMs);
       await send(
         "input.performActions",
         {
-          context: activeContext,
+          context: ctx,
           actions: [
             {
               type: "pointer",
@@ -1513,18 +1744,19 @@ export async function connectRealFirefox(
         },
         Math.max(DEFAULT_COMMAND_TIMEOUT_MS, timeoutMs),
       );
-      await send("input.releaseActions", { context: activeContext }).catch(() => {});
-      await refreshActiveUrl();
+      await send("input.releaseActions", { context: ctx }).catch(() => {});
+      await refreshContextUrl(ctx);
     },
 
     async type(selector: string, text: string, submit: boolean, refMap: RefMap, timeoutMs = 5_000): Promise<void> {
-      const { x, y, valueLength } = await locateVisiblePoint(selector, refMap, timeoutMs);
+      const ctx = activeContext;
+      const { x, y, valueLength } = await locateVisiblePoint(ctx, selector, refMap, timeoutMs);
 
       // Focus target via real BiDi pointer click
       await send(
         "input.performActions",
         {
-          context: activeContext,
+          context: ctx,
           actions: [
             {
               type: "pointer",
@@ -1563,32 +1795,34 @@ export async function connectRealFirefox(
         await send(
           "input.performActions",
           {
-            context: activeContext,
+            context: ctx,
             actions: [{ type: "key", id: "keyboard-0", actions: keyActions }],
           },
           Math.max(DEFAULT_COMMAND_TIMEOUT_MS, timeoutMs),
         );
       }
-      await send("input.releaseActions", { context: activeContext }).catch(() => {});
-      await refreshActiveUrl();
+      await send("input.releaseActions", { context: ctx }).catch(() => {});
+      await refreshContextUrl(ctx);
     },
 
     async pressKey(key: string): Promise<void> {
+      const ctx = activeContext;
       const actions = buildKeyChordActions(key);
       await send("input.performActions", {
-        context: activeContext,
+        context: ctx,
         actions: [{ type: "key", id: "keyboard-0", actions }],
       });
-      await send("input.releaseActions", { context: activeContext }).catch(() => {});
-      await refreshActiveUrl();
+      await send("input.releaseActions", { context: ctx }).catch(() => {});
+      await refreshContextUrl(ctx);
     },
 
     async hover(selector: string, refMap: RefMap, timeoutMs = 5_000): Promise<void> {
-      const { x, y } = await locateVisiblePoint(selector, refMap, timeoutMs);
+      const ctx = activeContext;
+      const { x, y } = await locateVisiblePoint(ctx, selector, refMap, timeoutMs);
       await send(
         "input.performActions",
         {
-          context: activeContext,
+          context: ctx,
           actions: [
             {
               type: "pointer",
@@ -1600,10 +1834,11 @@ export async function connectRealFirefox(
         },
         Math.max(DEFAULT_COMMAND_TIMEOUT_MS, timeoutMs),
       );
-      await send("input.releaseActions", { context: activeContext }).catch(() => {});
+      await send("input.releaseActions", { context: ctx }).catch(() => {});
     },
 
     async scroll(scrollOpts: RealFirefoxScrollOptions = {}): Promise<{ deltaX: number; deltaY: number; scrollX: number; scrollY: number }> {
+      const ctx = activeContext;
       const amount = scrollOpts.amount ?? 600;
       const dir = scrollOpts.direction ?? "down";
       let deltaX = scrollOpts.dx ?? 0;
@@ -1619,12 +1854,13 @@ export async function connectRealFirefox(
       let y = 200;
       let spec: TargetSpec | null = null;
       if (scrollOpts.selector) {
-        spec = resolveTargetSpec(scrollOpts.selector, scrollOpts.refMap ?? {});
-        const pt = await locateVisiblePoint(scrollOpts.selector, scrollOpts.refMap ?? {}, scrollOpts.timeoutMs ?? 5_000);
+        spec = resolveTargetSpec(scrollOpts.selector, scrollOpts.refMap ?? {}, ctx);
+        const pt = await locateVisiblePoint(ctx, scrollOpts.selector, scrollOpts.refMap ?? {}, scrollOpts.timeoutMs ?? 5_000);
         x = pt.x;
         y = pt.y;
       } else {
         const vp = await callInPage<{ w: number; h: number }>(
+          ctx,
           `() => ({
             w: Math.max(100, window.innerWidth || 800),
             h: Math.max(100, window.innerHeight || 600),
@@ -1635,6 +1871,7 @@ export async function connectRealFirefox(
       }
 
       const before = await callInPage<{ sx: number; sy: number; docHidden: boolean }>(
+        ctx,
         `(spec) => {
           ${IN_PAGE_ARIA_HELPERS}
           if (spec) {
@@ -1650,7 +1887,7 @@ export async function connectRealFirefox(
 
       // Dispatch wheel input strictly through WebDriver BiDi input.performActions (never DOM scrollBy).
       await send("input.performActions", {
-        context: activeContext,
+        context: ctx,
         actions: [
           {
             type: "wheel",
@@ -1669,9 +1906,10 @@ export async function connectRealFirefox(
           },
         ],
       });
-      await send("input.releaseActions", { context: activeContext }).catch(() => {});
+      await send("input.releaseActions", { context: ctx }).catch(() => {});
 
       const after = await callInPage<{ sx: number; sy: number; docHidden: boolean }>(
+        ctx,
         `(spec) => {
           ${IN_PAGE_ARIA_HELPERS}
           if (spec) {
@@ -1706,13 +1944,14 @@ export async function connectRealFirefox(
     },
 
     async waitFor(waitOpts): Promise<void> {
+      const ctx = activeContext;
       const timeoutMs = waitOpts.timeoutMs ?? 30_000;
       const state = waitOpts.state ?? "visible";
       const deadline = Date.now() + timeoutMs;
 
       if (!waitOpts.selector) {
         while (Date.now() <= deadline) {
-          const ready = await callInPage<string>("() => document.readyState");
+          const ready = await callInPage<string>(ctx, "() => document.readyState");
           if (ready === "complete") return;
           if (Date.now() + 100 > deadline) break;
           await sleep(100);
@@ -1720,9 +1959,10 @@ export async function connectRealFirefox(
         throw new Error(`Timeout waiting for page load (${timeoutMs}ms)`);
       }
 
-      const spec = resolveTargetSpec(waitOpts.selector, waitOpts.refMap ?? {});
+      const spec = resolveTargetSpec(waitOpts.selector, waitOpts.refMap ?? {}, ctx);
       while (Date.now() <= deadline) {
         const matched = await callInPage<boolean>(
+          ctx,
           `(spec, desired) => {
             ${IN_PAGE_ARIA_HELPERS}
             const { element } = findByRefOrSelector(spec);
@@ -1742,8 +1982,9 @@ export async function connectRealFirefox(
     },
 
     async screenshot(shotOpts = {}): Promise<Buffer> {
+      const ctx = activeContext;
       const res = await send("browsingContext.captureScreenshot", {
-        context: activeContext,
+        context: ctx,
         ...(shotOpts.fullPage ? { origin: "document" } : {}),
       });
       const b64 = typeof res.data === "string" ? res.data : "";
@@ -1765,11 +2006,13 @@ export async function connectRealFirefox(
         await subscribeOwnedContext(newCtx);
         if (tabOpts.url) {
           const navRes = await send("browsingContext.navigate", {
-            context: activeContext,
+            context: newCtx,
             url: tabOpts.url,
             wait: "interactive",
           });
-          activeUrl = typeof navRes.url === "string" ? navRes.url : tabOpts.url;
+          if (activeContext === newCtx) {
+            activeUrl = typeof navRes.url === "string" ? navRes.url : tabOpts.url;
+          }
         }
         return { text: `Created new tab${tabOpts.url ? ` at ${tabOpts.url}` : ""}` };
       }
@@ -1825,7 +2068,7 @@ export async function connectRealFirefox(
         if (activeContext === target.context) {
           const nextCtx = ownedContexts.values().next().value!;
           activeContext = nextCtx;
-          await refreshActiveUrl();
+          await refreshContextUrl(nextCtx);
         }
         return { text: `Closed tab ${targetIdx}` };
       }

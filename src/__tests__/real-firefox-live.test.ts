@@ -72,6 +72,20 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
         <button id="inside-del" onclick="document.body.dataset.deletedTarget = 'inside'">Delete</button>
       </section>
 
+      <!-- Interactive (<p><a>) and maxDepth snapshot ref parity fixtures -->
+      <div id="parity-box">
+        <p>Intro text with <a href="#para-del" id="para-del-link" onclick="event.preventDefault(); document.body.dataset.clickedLink = 'inner-para'">DeleteLink</a></p>
+        <a href="#outer-del" id="outer-del-link" onclick="event.preventDefault(); document.body.dataset.clickedLink = 'outer'">DeleteLink</a>
+      </div>
+      <div id="depth-box">
+        <section aria-label="Outer Section">
+          <section aria-label="Inner Deep Section">
+            <button id="deep-btn" onclick="document.body.dataset.depthTarget = 'deep'">DepthAction</button>
+          </section>
+        </section>
+        <button id="shallow-btn" onclick="document.body.dataset.depthTarget = 'shallow'">DepthAction</button>
+      </div>
+
       <form id="search-form" onsubmit="event.preventDefault(); document.body.dataset.submittedQuery = document.getElementById('q').value;">
         <input id="q" type="text" placeholder="Filter likes" value="stale-value" />
       </form>
@@ -235,6 +249,38 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     });
     expect(deletedTarget.data).toBe("inside");
 
+    // Interactive snapshot (--interactive --selector "#parity-box"): inner <p><a>DeleteLink</a></p> ref resolves to inner link, not outer!
+    const interactiveSnap = await actions.browserSnapshot({
+      session: "live-ff",
+      interactive: true,
+      selector: "#parity-box",
+    });
+    expect(interactiveSnap.text).toContain('link "DeleteLink" [ref=e1]');
+    await actions.browserClick({ session: "live-ff", selector: "@e1" });
+    const clickedLink = await actions.browserEvaluate({
+      session: "live-ff",
+      script: "document.body.dataset.clickedLink",
+    });
+    expect(clickedLink.data).toBe("inner-para");
+
+    // Depth-limited snapshot (--max-depth 0 --selector "#depth-box"): omits nested deep button and @ref clicks shallow button!
+    const depthSnap = await actions.browserSnapshot({
+      session: "live-ff",
+      maxDepth: 0,
+      selector: "#depth-box",
+    });
+    expect(depthSnap.text).toContain('button "DepthAction"');
+    const depthRef = Object.entries(sessionManager.getOrThrow("live-ff").refMap).find(
+      ([, v]) => v.role === "button" && v.name === "DepthAction",
+    );
+    expect(depthRef).toBeDefined();
+    await actions.browserClick({ session: "live-ff", selector: `@${depthRef![0]}` });
+    const depthTarget = await actions.browserEvaluate({
+      session: "live-ff",
+      script: "document.body.dataset.depthTarget",
+    });
+    expect(depthTarget.data).toBe("shallow");
+
     // On bp's background tab (document.hidden === true), pure BiDi wheel raises an explicit background-tab error
     await expect(actions.browserScroll({ session: "live-ff", direction: "down", amount: 700 })).rejects.toThrow(
       /Firefox tab is in the background/,
@@ -300,11 +346,11 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     expect(remainingUrls).toEqual([`${baseUrl}/user-tab`]);
   }, 60_000);
 
-  it("gracefully quits running throwaway Firefox on --relaunch (sessionstore-final-state-write-complete) and restores tabs", async () => {
+  it("gracefully quits ONLY the target profile on --relaunch and restores tabs via one-shot restore under default startup prefs", async () => {
+    // Deliberately omit browser.startup.page = 3 so Firefox uses its default homepage startup (1)!
     await writeFile(
       join(relaunchProfileDir, "user.js"),
       [
-        'user_pref("browser.startup.page", 3);',
         'user_pref("browser.shell.checkDefaultBrowser", false);',
         'user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);',
         'user_pref("browser.startup.homepage_override.mstone", "ignore");',
@@ -313,6 +359,7 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     );
 
     // 1. Start throwaway Firefox WITHOUT --remote-debugging-port at /restored-tab
+    // (Note: firefoxProc from beforeAll is ALSO running concurrently on `profileDir`!)
     const noBidiProc = spawn(
       FIREFOX_BIN,
       ["-profile", relaunchProfileDir, "-no-remote", "-headless", `${baseUrl}/restored-tab`],
@@ -327,25 +374,24 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
       await sleep(100);
     }
     expect(restoredTabHits).toBeGreaterThanOrEqual(1);
-    // Allow sessionstore's 2s debounce to flush initial tab state
     await sleep(2500);
     expect(noBidiProc.exitCode).toBeNull();
+    expect(firefoxProc?.exitCode).toBeNull();
 
     let checkpointsAtQuit: Record<string, boolean> = {};
 
-    // 2. Call connectRealFirefox with relaunch: true using the REAL defaultRequestGracefulQuit
+    // 2. Call connectRealFirefox with relaunch: true using REAL defaultFindRunningFirefoxPids,
+    // REAL defaultFindProfileOwnerPids (lsof .parentlock), and REAL defaultRequestGracefulQuit!
     const session = await connectRealFirefox(
       {
         sessionName: "relaunch-live",
         profileDir: relaunchProfileDir,
         firefoxApp: FIREFOX_BIN,
         relaunch: true,
-        startupTimeoutMs: 30_000,
+        startupTimeoutMs: 35_000,
       },
       undefined,
       {
-        findRunningFirefoxPids: async () => (noBidiProc.exitCode === null && noBidiProc.pid ? [noBidiProc.pid] : []),
-        requestGracefulQuit: defaultRequestGracefulQuit,
         startFirefoxBackground: async (app, _port, prof) => {
           checkpointsAtQuit = JSON.parse(
             await readFile(join(prof!, "sessionCheckpoints.json"), "utf8"),
@@ -360,8 +406,9 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
       },
     );
 
-    // Verify noBidiProc exited cleanly (code 0, no signal) and wrote clean sessionstore checkpoints
+    // Verify ONLY noBidiProc exited cleanly (code 0, no signal) while unrelated firefoxProc stayed running!
     expect(await noBidiExit).toEqual({ code: 0, signal: null });
+    expect(firefoxProc?.exitCode).toBeNull();
     expect(checkpointsAtQuit["quit-application"]).toBe(true);
     expect(checkpointsAtQuit["sessionstore-final-state-write-complete"]).toBe(true);
 

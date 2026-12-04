@@ -35,6 +35,7 @@ async function startFakeBidiServer(options?: {
   initialTabs?: Array<{ context: string; url: string }>;
   docHidden?: boolean;
   delayCreateTabNumber?: number;
+  delaySubscribeContext?: string;
   onCommand?: (cmd: RecordedBidiCommand) => Record<string, unknown> | undefined;
 }) {
   const recorded: RecordedBidiCommand[] = [];
@@ -52,6 +53,12 @@ async function startFakeBidiServer(options?: {
   let delayedCreateArrivedResolve: (() => void) | undefined;
   const delayedCreateArrived = new Promise<void>((r) => {
     delayedCreateArrivedResolve = r;
+  });
+
+  let releaseDelayedSubscribe: (() => void) | undefined;
+  let delayedSubscribeArrivedResolve: (() => void) | undefined;
+  const delayedSubscribeArrived = new Promise<void>((r) => {
+    delayedSubscribeArrivedResolve = r;
   });
 
   const broadcast = (payload: Record<string, unknown>) => {
@@ -118,9 +125,16 @@ async function startFakeBidiServer(options?: {
                 capabilities: { browserName: "firefox", "moz:processID": 99991 },
               });
               break;
-            case "session.subscribe":
-              reply({ subscription: "sub-1" });
+            case "session.subscribe": {
+              const ctxs = (cmd.params.contexts as string[] | undefined) ?? [];
+              if (options?.delaySubscribeContext && ctxs.includes(options.delaySubscribeContext)) {
+                releaseDelayedSubscribe = () => reply({ subscription: "sub-delayed" });
+                delayedSubscribeArrivedResolve?.();
+              } else {
+                reply({ subscription: "sub-1" });
+              }
               break;
+            }
             case "session.end":
               reply({});
               break;
@@ -345,6 +359,8 @@ async function startFakeBidiServer(options?: {
     broadcast,
     delayedCreateArrived,
     releaseDelayedCreate: () => releaseDelayedCreate?.(),
+    delayedSubscribeArrived,
+    releaseDelayedSubscribe: () => releaseDelayedSubscribe?.(),
     async close() {
       for (const s of sockets) s.destroy();
       await new Promise<void>((r) => server.close(() => r()));
@@ -428,19 +444,35 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
         undefined,
         {
           findRunningFirefoxPids: async () => [42424],
+          findProfileOwnerPids: async () => [42424],
           requestGracefulQuit,
           startFirefoxBackground,
         },
       ),
     ).rejects.toThrow(/Firefox is running without WebDriver BiDi enabled[\s\S]*--relaunch/);
 
+    // When a different profile is running (profileOwnerPids is empty), reports that target profile is not running
+    await expect(
+      connectRealFirefox(
+        { sessionName: "x-likes", profileDir: emptyProfile },
+        undefined,
+        {
+          findRunningFirefoxPids: async () => [42424],
+          findProfileOwnerPids: async () => [],
+          requestGracefulQuit,
+          startFirefoxBackground,
+        },
+      ),
+    ).rejects.toThrow(/Firefox is not running with --remote-debugging-port[\s\S]*--relaunch/);
+
     expect(requestGracefulQuit).not.toHaveBeenCalled();
     expect(startFirefoxBackground).not.toHaveBeenCalled();
   });
 
-  it("requests native graceful quit and restarts in background when --relaunch is explicitly set", async () => {
+  it("requests native graceful quit, arms one-shot session restore, and restarts in background when --relaunch is set", async () => {
     const prof = await mkdtemp(join(tmpdir(), "bp-ff-relaunch-"));
     tempDirs.push(prof);
+    await writeFile(join(prof, "sessionstore.jsonlz4"), "fake-lz4");
 
     let alive = true;
     const requestGracefulQuit = vi.fn(async () => {
@@ -457,18 +489,97 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
       { sessionName: "x-relaunch", profileDir: prof, relaunch: true, startupTimeoutMs: 5000 },
       undefined,
       {
-        findRunningFirefoxPids: async () => [51515],
+        findRunningFirefoxPids: async () => [51515, 62626], // 62626 is an unrelated profile!
+        findProfileOwnerPids: async () => [51515],
         requestGracefulQuit,
         isPidAlive: () => alive,
         startFirefoxBackground,
       },
     );
 
+    // Only the target profile's owner (51515) was quit; unrelated 62626 was untouched!
+    expect(requestGracefulQuit).toHaveBeenCalledTimes(1);
     expect(requestGracefulQuit).toHaveBeenCalledWith(51515);
+    // One-shot session restoration was armed in prefs.js
+    const prefsText = await readFile(join(prof, "prefs.js"), "utf8");
+    expect(prefsText).toContain('user_pref("browser.sessionstore.resume_session_once", true);');
     expect(startFirefoxBackground).toHaveBeenCalledTimes(1);
     expect(session.sessionId).toBe("fake-bidi-session-1");
     expect(protectedRealFirefoxPids.has(99991)).toBe(true);
     await session.close();
+  });
+
+  it("never quits unrelated running profiles on --firefox-profile --relaunch and refuses ambiguous default --relaunch", async () => {
+    const targetProf = await mkdtemp(join(tmpdir(), "bp-ff-unopened-prof-"));
+    const rootDir = await mkdtemp(join(tmpdir(), "bp-ff-ambig-root-"));
+    tempDirs.push(targetProf, rootDir);
+
+    const requestGracefulQuit = vi.fn();
+    let srv: Awaited<ReturnType<typeof startFakeBidiServer>> | undefined;
+    const startFirefoxBackground = vi.fn(async () => {
+      srv = await startFakeBidiServer();
+      fakeServers.push(srv);
+      await writeFile(join(targetProf, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srv.port }));
+    });
+
+    // Target profile is NOT running (findProfileOwnerPids => []), while personal Firefox (8800) IS running:
+    const s = await connectRealFirefox(
+      { sessionName: "isolated", profileDir: targetProf, relaunch: true, startupTimeoutMs: 5000 },
+      undefined,
+      {
+        findRunningFirefoxPids: async () => [8800],
+        findProfileOwnerPids: async () => [],
+        requestGracefulQuit,
+        startFirefoxBackground,
+      },
+    );
+    expect(requestGracefulQuit).not.toHaveBeenCalled();
+    await s.close();
+
+    // When --firefox-profile is omitted and multiple Firefox instances are running, --relaunch refuses ambiguously:
+    await expect(
+      connectRealFirefox(
+        { sessionName: "ambig", relaunch: true, startupTimeoutMs: 2000 },
+        undefined,
+        {
+          firefoxProfilesRoot: rootDir,
+          findRunningFirefoxPids: async () => [8800, 8801],
+          findProfileOwnerPids: async () => [],
+          requestGracefulQuit,
+          startFirefoxBackground,
+        },
+      ),
+    ).rejects.toThrow(/multiple Firefox instances are running/);
+    expect(requestGracefulQuit).not.toHaveBeenCalled();
+  });
+
+  it("pins new-tab navigation to newCtx even if a concurrent tabs switch mutates activeContext", async () => {
+    const srv = await startFakeBidiServer({
+      initialTabs: [{ context: "jv-tab-1", url: "https://mail.google.com/" }],
+      delaySubscribeContext: "bp-tab-2",
+    });
+    fakeServers.push(srv);
+
+    await actions.sessionCreate({ name: "rf-switch-race", type: "real-firefox", wsUrl: srv.wsUrl });
+
+    // Start creating a new tab with URL while pausing on its session.subscribe step
+    const newTabPromise = actions.browserTabs({
+      session: "rf-switch-race",
+      action: "new",
+      url: "https://x.com/jv/likes",
+    });
+    await srv.delayedSubscribeArrived;
+
+    // Concurrently switch activeContext to index 0 (jv-tab-1) before newTabPromise reaches navigate!
+    await actions.browserTabs({ session: "rf-switch-race", action: "switch", index: 0 });
+    srv.releaseDelayedSubscribe();
+    await newTabPromise;
+
+    // Navigation MUST have targeted bp-tab-2, leaving jv-tab-1 at https://mail.google.com/!
+    const navCmd = srv.recorded.find((c) => c.method === "browsingContext.navigate");
+    expect(navCmd?.params.context).toBe("bp-tab-2");
+    expect(srv.tabs.find((t) => t.context === "jv-tab-1")?.url).toBe("https://mail.google.com/");
+    expect(srv.tabs.find((t) => t.context === "bp-tab-2")?.url).toBe("https://x.com/jv/likes");
   });
 
   it("double-forks binary launches so relaunched Firefox is never owned or reaped by the daemon reaper", async () => {

@@ -24,7 +24,8 @@ bp session create x-likes --browser real-firefox
 If Firefox is running **without** `--remote-debugging-port`, `bp` refuses to quit or restart Firefox silently and prints instructions offering `--relaunch`:
 
 ```bash
-# Explicitly quit Firefox (native AppKit NSRunningApplication.terminate() on macOS / SIGTERM on Linux so sessionstore saves open tabs) and relaunch inactive in background:
+# Explicitly quit the target Firefox profile (native AppKit NSRunningApplication.terminate() on macOS / SIGTERM on Linux),
+# arm one-shot session restoration (browser.sessionstore.resume_session_once), and relaunch inactive in background:
 bp session create x-likes --browser real-firefox --relaunch
 
 # Or start Firefox manually in the background without stealing focus:
