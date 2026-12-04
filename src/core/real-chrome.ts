@@ -160,6 +160,18 @@ const OWNED_TAB_POPUP_GUARD_SCRIPT = `(() => {
     },
     true,
   );
+
+  // Native form.submit() fires no submit event, so coerce its target here too.
+  try {
+    const nativeSubmit = HTMLFormElement.prototype.submit;
+    HTMLFormElement.prototype.submit = function () {
+      coerceBaseTargets();
+      if (!isSameTabTarget(this.getAttribute("target"))) {
+        this.setAttribute("target", "_self");
+      }
+      return nativeSubmit.call(this);
+    };
+  } catch {}
 })();`;
 
 /**

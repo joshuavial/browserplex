@@ -148,6 +148,8 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
       <select id="sort"><option value="recent">Recent</option><option value="top">Top</option></select>
       <iframe id="child-frame" src="/embed-frame" style="width:300px;height:80px;border:1px solid #ccc;"></iframe>
       <a id="blank-link" href="/second" target="_blank">Open Target Blank</a>
+      <form id="report" target="_blank" action="/second" method="get"></form>
+      <button id="report-btn" type="button" onclick="document.getElementById('report').submit()">Report</button>
       <div style="margin-top:1800px;" id="bottom-marker">Bottom of feed</div>
     </main>
     <script>console.log("BP_FEED_READY");</script>
@@ -340,6 +342,14 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
       script: "window.open('/second', '_blank', 'popup,width=400,height=300')",
     });
     expect(winOpenResult.data).toBeNull();
+
+    // Native form.submit() on a target="_blank" form fires no submit event; it must still stay in-tab.
+    await actions.browserClick({ session: "live-chrome", selector: "#report-btn" });
+    await actions.browserWaitFor({ session: "live-chrome", selector: "#bottom-marker", state: "detached" });
+    const afterFormSubmitTitle = await actions.browserEvaluate({ session: "live-chrome", script: "document.title" });
+    expect(afterFormSubmitTitle.data).toBe("Second Chrome Tab");
+    expect((await queryChromeTargets(cdpWsUrl)).filter((t) => t.type === "page")).toHaveLength(2);
+    await actions.browserNavigate({ session: "live-chrome", url: feedUrl });
 
     await actions.browserClick({ session: "live-chrome", selector: "#blank-link" });
     await actions.browserWaitFor({ session: "live-chrome", selector: "h1" });
