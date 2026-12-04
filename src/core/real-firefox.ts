@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseRef } from "./snapshot.js";
+import { redactInventoryUrl } from "./url.js";
 import type { ConsoleMessage, NetworkRequest, RefMap } from "./types.js";
 
 export const DEFAULT_FIREFOX_APP_MAC = "/Applications/Firefox.app";
@@ -2152,7 +2153,7 @@ export async function connectRealFirefox(
         const items: RealFirefoxTabInfo[] = rawContexts.map((c, i) => ({
           index: i,
           context: c.context,
-          url: c.url ?? "",
+          url: redactInventoryUrl(c.url ?? ""),
           owned: ownedContexts.has(c.context),
           active: c.context === activeContext,
         }));
@@ -2173,7 +2174,7 @@ export async function connectRealFirefox(
         const chosen = rawContexts[tabOpts.index];
         activeContext = chosen.context;
         activeUrl = chosen.url ?? activeUrl;
-        return { text: `Switched to tab ${tabOpts.index}: ${activeUrl}` };
+        return { text: `Switched to tab ${tabOpts.index}: ${redactInventoryUrl(activeUrl)}` };
       }
 
       if (act === "close") {
@@ -2185,7 +2186,7 @@ export async function connectRealFirefox(
         const target = rawContexts[targetIdx];
         if (!ownedContexts.has(target.context)) {
           throw new Error(
-            `Refusing to close tab ${targetIdx} (${target.url ?? ""}): tab was not opened by this bp session.`,
+            `Refusing to close tab ${targetIdx} (${redactInventoryUrl(target.url ?? "")}): tab was not opened by this bp session.`,
           );
         }
         if (ownedContexts.size <= 1) {

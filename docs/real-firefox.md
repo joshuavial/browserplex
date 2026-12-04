@@ -66,7 +66,7 @@ Because Firefox binds `--remote-debugging-port` for the lifetime of the browser 
 - `bp wait [selector] [--state attached|detached|visible|hidden]`
 - `bp screenshot [-o <path>] [--full-page]`
 - `bp console [--clear]`, `bp network [--clear]` (scoped strictly to `bp`-owned tabs; user tabs are never recorded)
-- `bp tabs list|new|switch|close` (`new` opens with `background: true`; `switch` changes `bp`'s target tab without activating the window; `close` refuses to close tabs not opened by `bp`)
+- `bp tabs list|new|switch|close` (`new` opens with `background: true`; `switch` changes `bp`'s target tab without activating the window; `close` refuses to close tabs not opened by `bp`; `session list` and `tabs list|switch` strip URL query strings, fragments, and credentials via `redactInventoryUrl`)
 
 ### Unsupported Commands (raise an explicit runtime error)
 

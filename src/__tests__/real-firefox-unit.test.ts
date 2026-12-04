@@ -732,6 +732,45 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     expect(new Set(inputContexts)).toEqual(new Set(["bp-tab-1"]));
   });
 
+  it("redacts query strings, fragments, and credentials in real-firefox session and tab listings", async () => {
+    const srv = await startFakeBidiServer({
+      initialTabs: [{ context: "jv-oauth-tab", url: "https://example.com/oauth/cb?code=LIVE_SECRET&state=XYZ#frag" }],
+    });
+    fakeServers.push(srv);
+
+    await actions.sessionCreate({ name: "rf-redact", type: "real-firefox", wsUrl: srv.wsUrl });
+    await actions.browserNavigate({
+      session: "rf-redact",
+      url: "https://x.com/jv/likes?token=PRIVATE_TOK#top",
+    });
+
+    expect(sessionManager.list()[0]?.url).toBe("https://x.com/jv/likes");
+    const sessList = await actions.sessionList();
+    expect(sessList.text).toContain("https://x.com/jv/likes");
+    expect(sessList.text).not.toContain("PRIVATE_TOK");
+    expect(sessList.text).not.toContain("#top");
+
+    const tabsList = await actions.browserTabs({ session: "rf-redact", action: "list" });
+    expect(tabsList.text).toContain("0: https://example.com/oauth/cb");
+    expect(tabsList.text).toContain("1: https://x.com/jv/likes [active] (bp)");
+    expect(tabsList.text).not.toContain("LIVE_SECRET");
+    expect(tabsList.text).not.toContain("PRIVATE_TOK");
+    expect(JSON.stringify(tabsList.data)).not.toContain("LIVE_SECRET");
+    expect(JSON.stringify(tabsList.data)).not.toContain("PRIVATE_TOK");
+
+    // Refusing to close a user-owned tab must also redact its URL
+    await expect(actions.browserTabs({ session: "rf-redact", action: "close", index: 0 })).rejects.toThrow(
+      /https:\/\/example\.com\/oauth\/cb\): tab was not opened by this bp session/,
+    );
+    await expect(actions.browserTabs({ session: "rf-redact", action: "close", index: 0 })).rejects.not.toThrow(
+      /LIVE_SECRET/,
+    );
+
+    const switched = await actions.browserTabs({ session: "rf-redact", action: "switch", index: 0 });
+    expect(switched.text).toBe("Switched to tab 0: https://example.com/oauth/cb");
+    expect(switched.text).not.toContain("LIVE_SECRET");
+  });
+
   it("double-forks binary launches so relaunched Firefox is never owned or reaped by the daemon reaper", async () => {
     const binDir = await mkdtemp(join(tmpdir(), "bp-ff-bin-"));
     tempDirs.push(binDir);
