@@ -7,6 +7,12 @@
   calls Playwright `page.emulateMedia` on the session's current page without a new context or
   navigation. `system` clears the emulation so the page follows the OS appearance.
 
+### Changed
+- **Redact inventory URLs by default:** `bp session list` (and `--json`), MCP `session_list`, and
+  `bp tabs` / `browser_tabs` listings strip query strings, fragments, and URL credentials to origin +
+  path so live OAuth callbacks or tokens from another session are not exposed in status output.
+  Page-driving commands (`navigate`, `snapshot`, `eval`) continue to return the full URL.
+
 ## [0.7.0] - 2026-11-12
 
 ### Added

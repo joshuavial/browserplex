@@ -1,6 +1,7 @@
 import { chromium, firefox, webkit, _electron, type Browser, type BrowserContext, type Page, type ElectronApplication } from 'playwright';
 import type { BrowserSession, BrowserType, SessionInfo, ConsoleMessage, NetworkRequest, DownloadRecord, ChromiumLaunchOptions, ElectronLaunchOptions, TauriLaunchOptions } from './types.js';
 import { launchTauri, type TauriSession } from './tauri.js';
+import { redactInventoryUrl } from './url.js';
 
 class SessionManager {
   private sessions: Map<string, BrowserSession> = new Map();
@@ -200,9 +201,11 @@ class SessionManager {
       result.push({
         name: session.name,
         type: session.type,
-        url: session.type === 'tauri'
-          ? String(session.tauri?.hello.href ?? "")
-          : session.page.url(),
+        url: redactInventoryUrl(
+          session.type === 'tauri'
+            ? String(session.tauri?.hello.href ?? "")
+            : session.page.url(),
+        ),
         createdAt: session.createdAt.toISOString(),
         lastUsedAt: session.lastUsedAt.toISOString(),
         idleMs: Math.max(0, now - session.lastUsedAt.getTime()),
