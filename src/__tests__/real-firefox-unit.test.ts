@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -626,8 +626,10 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
       srvA = await startFakeBidiServer({ initialTabs: [{ context: "wrong-a", url: "https://wrong.example/" }] });
       srvB = await startFakeBidiServer({ initialTabs: [{ context: "right-b", url: "https://right.example/" }] });
       fakeServers.push(srvA, srvB);
-      await writeFile(join(profA, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srvA.port }));
       await writeFile(join(profB, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srvB.port }));
+      await writeFile(join(profA, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srvA.port }));
+      const future = new Date(Date.now() + 10_000);
+      await utimes(join(profA, "WebDriverBiDiServer.json"), future, future);
     });
 
     const s = await connectRealFirefox(

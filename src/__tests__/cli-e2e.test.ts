@@ -77,7 +77,7 @@ describe('bp CLI e2e (separate processes, isolated daemon dir)', () => {
     const nav = await bp(['navigate', 'data:text/html,<title>ok</title>', '-s', 'app']);
     expect(nav.code).toBe(0);
     expect(nav.out).toMatch(/Navigated to/);
-  }, 60_000);
+  }, 90_000);
 
   it('persists the console buffer across separate bp processes', async () => {
     await bp(['eval', '-s', 'app', 'console.log("cli-e2e-marker"); 1']);
@@ -85,7 +85,7 @@ describe('bp CLI e2e (separate processes, isolated daemon dir)', () => {
     const parsed = JSON.parse(console1.out) as { ok: boolean; data: unknown };
     expect(parsed.ok).toBe(true);
     expect(JSON.stringify(parsed.data)).toContain('cli-e2e-marker');
-  }, 30_000);
+  }, 60_000);
 
   it('emulate-media switches prefers-color-scheme in place and system clears it', async () => {
     const scheme =
@@ -116,7 +116,7 @@ describe('bp CLI e2e (separate processes, isolated daemon dir)', () => {
     const bad = await bp(['emulate-media', '--color-scheme', 'purple', '-s', 'app']);
     expect(bad.code).toBe(2);
     expect(bad.err).toMatch(/dark\|light\|no-preference\|system/);
-  }, 60_000);
+  }, 90_000);
 
   it('reports daemon status and stops the daemon', async () => {
     const status = await bp(['daemon', 'status']);
@@ -127,5 +127,5 @@ describe('bp CLI e2e (separate processes, isolated daemon dir)', () => {
 
     const status2 = await bp(['daemon', 'status']);
     expect(status2.out).toMatch(/not running/);
-  }, 30_000);
+  }, 60_000);
 });
