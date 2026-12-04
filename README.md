@@ -2,7 +2,7 @@
 
 > **Why this exists:** The standard Playwright MCP server doesn't support multiple concurrent users. When multiple AI agents try to use it simultaneously, they conflict over the single browser instance. Browserplex solves this by providing named sessions, allowing each agent to manage its own isolated browser session.
 
-MCP server for managing multiple named browser sessions. Built on Playwright with support for Chromium, Firefox, WebKit (Safari), Camoufox (stealth Firefox), Electron, agent-backed Tauri apps, and stock installed Firefox over WebDriver BiDi (`real-firefox`).
+MCP server for managing multiple named browser sessions. Built on Playwright with support for Chromium, Firefox, WebKit (Safari), Camoufox (stealth Firefox), Electron, agent-backed Tauri apps, stock installed Firefox over WebDriver BiDi (`real-firefox`), and stock running Google Chrome over CDP (`real-chrome`).
 
 ## Installation
 
@@ -111,6 +111,7 @@ the Electron **main** process (the script body receives the Electron module as `
 | `electron` | Electron | Drive an Electron desktop app (renderer + preload bridge) |
 | `tauri` | Tauri WKWebView | Drive a trusted debug/test Tauri app through its injected automation agent |
 | `real-firefox` | Stock Firefox (WebDriver BiDi) | Attach to your installed Firefox (`127.0.0.1` BiDi) with existing profile & logins |
+| `real-chrome` | Stock Google Chrome (CDP) | Attach to your running Google Chrome (`127.0.0.1` CDP via `DevToolsActivePort`) with existing profile & logins |
 
 ### Driving Electron apps
 
@@ -210,6 +211,32 @@ Safety, focus, and lifecycle guarantees (see [`docs/real-firefox.md`](docs/real-
 - **Never stores credentials or cookies**: `storage save` and `storage load` are disabled for `real-firefox` and fail with an explicit error.
 - **Supported commands**: `session create|list|destroy`, `navigate`, `back`, `text`, `snapshot` (with `@e1` refs), `eval`, `click`, `type`, `press`, `hover`, `scroll`, `fill`, `wait`, `screenshot` (incl. `--full-page` and `-o`), `console`, `network` (scoped to `bp`-owned tabs only), and `tabs` (`list|new|switch|close`).
 - **Unsupported commands** (raise a clear runtime error): `storage save`, `storage load`, `drag`, `select`, `upload`, `dialog`, `resize`, `emulate-media`, `download list|save`, `electron-eval`, and `--frame` iframe scoping.
+
+### Driving Real Chrome (`real-chrome`)
+
+`bp session create <name> --browser real-chrome` (or `bp create <name> --browser real-chrome`) attaches to your running Google Chrome (e.g. `/Applications/Google Chrome.app`) over **Chrome DevTools Protocol (CDP)** on `127.0.0.1`, using your normal profile and signed-in sessions while reusing Browserplex's Playwright `Page`-based actions.
+
+Chrome 136+ ignores `--remote-debugging-port` on the default user data directory. In Chrome 144+ (verified on Chrome 158), enable remote debugging once in your running Chrome:
+
+1. Open `chrome://inspect/#remote-debugging` and check **"Allow remote debugging for this browser instance"** (writes `~/Library/Application Support/Google/Chrome/DevToolsActivePort`).
+2. Attach with `bp` and click **"Allow"** in Chrome's **"Allow remote debugging?"** confirmation dialog:
+
+```bash
+bp session create x-likes --browser real-chrome
+bp navigate https://x.com/handle/likes -s x-likes
+bp snapshot -s x-likes --interactive
+bp text -s x-likes
+bp scroll down --amount 800 -s x-likes
+bp session destroy x-likes
+```
+
+Safety, focus, and lifecycle guarantees (see [`docs/real-chrome.md`](docs/real-chrome.md) for full details):
+
+- **Loopback only (`127.0.0.1`)**: connects exclusively to `ws://127.0.0.1:<port>/devtools/browser/<uuid>` discovered from `DevToolsActivePort` (or `--remote-debugging-port <port>` with `redirect: "error"`).
+- **Wire-level user-tab & download isolation**: an in-process CDP filter proxy intercepts root `Target.setAutoAttach` and attaches upstream strictly to `bp`-owned target IDs (never attaching a debugger session to pre-existing user tabs or touching user tab media/color-scheme, focus, or runtime state), intercepts `Browser.setDownloadBehavior` so native user downloads stay intact, opens `bp` tabs strictly in the background (`Target.createTarget` with `background: true`), suppresses `window.open` popups and rewrites `_blank` link/form targets to `_self` so clicks cannot open foreground windows, and closes **only** `bp`-opened tabs on `bp session destroy` without quitting or relaunching Chrome.
+- **Never stores credentials or cookies**: `storage save` and `storage load` are disabled for `real-chrome` and fail with an explicit error.
+- **Supported commands**: `session create|list|destroy`, `navigate`, `back`, `text`, `snapshot` (with `@e1` refs), `eval`, `click`, `type`, `press`, `hover`, `scroll`, `fill`, `select`, `drag`, `upload`, `dialog`, `wait`, `screenshot` (incl. `--full-page` and `-o`), `emulate-media`, `console`, `network`, `tabs` (`list|new|switch|close`), and `--frame` iframe scoping.
+- **Unsupported commands** (raise a clear runtime error): `storage save`, `storage load`, `resize`, `download list|save`, `electron-eval`, and `--relaunch`.
 
 ## Tools
 

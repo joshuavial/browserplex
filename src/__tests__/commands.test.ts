@@ -126,6 +126,30 @@ describe('parseCommand: headless/headed flags (gh #1)', () => {
 
     expect(() => parseCommand(['scroll', 'diagonal', '-s', 'x-likes'])).toThrow(/down\|up\|left\|right/);
   });
+
+  it('parses real-chrome options on session create', () => {
+    const create = parseCommand([
+      'session',
+      'create',
+      'x-chrome',
+      '--browser',
+      'real-chrome',
+      '--remote-debugging-port',
+      '9222',
+      '--chrome-user-data-dir',
+      '/tmp/chrome-data',
+      '--startup-timeout',
+      '45000',
+    ]);
+    expect(create.spec.tool).toBe('session_create');
+    expect(create.args).toMatchObject({
+      name: 'x-chrome',
+      type: 'real-chrome',
+      remoteDebuggingPort: 9222,
+      chromeUserDataDir: '/tmp/chrome-data',
+      startupTimeoutMs: 45000,
+    });
+  });
 });
 
 describe('parseCommand: default browser', () => {

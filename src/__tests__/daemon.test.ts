@@ -133,7 +133,11 @@ describe('daemon idle-exit', () => {
     const d = await startDaemon('800'); // short idle, no session created, no lingering connection
     const pid = await readPid(d.pidPath);
     expect(alive(pid)).toBe(true);
-    await sleep(2000); // > idle + teardown, with NO socket connects (which would re-arm)
+    // Wait out idle + teardown with NO socket connects (which would re-arm). Poll the pid rather than
+    // a fixed sleep: on a loaded Mac the exited process can take over a second to be reaped.
+    const deadline = Date.now() + 10_000;
+    await sleep(1000);
+    while (alive(pid) && Date.now() < deadline) await sleep(100);
     expect(alive(pid)).toBe(false);
     await fs.rm(d.dir, { recursive: true, force: true });
   }, 30_000);
