@@ -2,7 +2,7 @@
 
 > **Why this exists:** The standard Playwright MCP server doesn't support multiple concurrent users. When multiple AI agents try to use it simultaneously, they conflict over the single browser instance. Browserplex solves this by providing named sessions, allowing each agent to manage its own isolated browser session.
 
-MCP server for managing multiple named browser sessions. Built on Playwright with support for Chromium, Firefox, WebKit (Safari), Camoufox (stealth Firefox), Electron, agent-backed Tauri apps, stock installed Firefox over WebDriver BiDi (`real-firefox`), and stock running Google Chrome over CDP (`real-chrome`).
+MCP server for managing multiple named browser sessions. Built on Playwright with support for Chromium, Firefox, WebKit (Safari), Camoufox (stealth Firefox), Electron, agent-backed Tauri apps, your everyday installed Firefox through the bp extension (`firefox-ext`) or over WebDriver BiDi (`real-firefox`), and stock running Google Chrome over CDP (`real-chrome`).
 
 ## Installation
 
@@ -110,7 +110,8 @@ the Electron **main** process (the script body receives the Electron module as `
 | `camoufox` | Firefox | Default. Stealth browsing, anti-detection |
 | `electron` | Electron | Drive an Electron desktop app (renderer + preload bridge) |
 | `tauri` | Tauri WKWebView | Drive a trusted debug/test Tauri app through its injected automation agent |
-| `real-firefox` | Stock Firefox (WebDriver BiDi) | Attach to your installed Firefox (`127.0.0.1` BiDi) with existing profile & logins |
+| `firefox-ext` | Your Firefox (bp extension) | Default for your own Firefox: drive background tabs with your logins, no remote port, no robot mode |
+| `real-firefox` | Stock Firefox (WebDriver BiDi) | Fallback: attach over `127.0.0.1` BiDi; needs the remote port, which puts Firefox in robot mode |
 | `real-chrome` | Stock Google Chrome (CDP) | Attach to your running Google Chrome (`127.0.0.1` CDP via `DevToolsActivePort`) with existing profile & logins |
 
 ### Driving Electron apps
@@ -183,7 +184,20 @@ See [`docs/tauri.md`](docs/tauri.md) for the full command set and caveats. In br
 - `browser_evaluate`/`bp eval` runs arbitrary renderer JavaScript; use only with trusted debug/test apps.
 - Screenshots render from inside the trusted webview first, avoiding macOS WKWebView black-window OS captures.
 
+### Driving your everyday Firefox (`firefox-ext`)
+
+`bp session create <name> -b firefox-ext` drives your normal Firefox through the bp WebExtension and a
+native-messaging host. Firefox runs without `--remote-debugging-port`, so `navigator.webdriver` stays
+`false` and sites behind Cloudflare see an ordinary browser. Install once with
+`bp firefox-ext install-host` plus the signed add-on, then turn control on with the bp toolbar button
+(off by default). bp opens and drives only its own background tabs. See
+[`docs/firefox-ext.md`](docs/firefox-ext.md) for setup, supported commands and differences.
+
 ### Driving Real Firefox (`real-firefox`)
+
+Prefer `firefox-ext` for your own Firefox. `real-firefox` needs Firefox's remote-debugging port, which
+switches Firefox into WebDriver (robot) mode: `navigator.webdriver` is `true`, the address bar shows a
+robot, and Cloudflare challenges or blocks sites. `bp session create` prints this warning.
 
 `bp session create <name> --browser real-firefox` (or `bp create <name> --browser real-firefox`) attaches to a running stock Firefox installation (e.g. `/Applications/Firefox.app`) over Firefox's built-in **WebDriver BiDi** protocol on `127.0.0.1`, using your normal profile and signed-in sessions rather than Playwright's patched Firefox. It uses Node 24's built-in `WebSocket` with zero extra dependencies.
 
@@ -207,7 +221,7 @@ Safety, focus, and lifecycle guarantees (see [`docs/real-firefox.md`](docs/real-
 - **Loopback only (`127.0.0.1`)**: connects exclusively to `ws://127.0.0.1:<port>/session` (discovered from `<profile>/WebDriverBiDiServer.json` or `--remote-debugging-port <port>`, fallback `9222`).
 - **Never steals focus**: opens a dedicated background tab (`browsingContext.create` with `background: true`) and never activates windows. All input uses BiDi `input.performActions` only (never `osascript`, `System Events`, or macOS Accessibility). Note: Gecko ignores compositor `wheel` actions on inactive background tabs (`document.hidden === true`), so `bp scroll` works on the window's active tab and raises a clear error on inactive background tabs directing callers to `bp eval "window.scrollBy(dx, dy)"`. Infinite-scroll feeds that stall while `document.hidden === true` need synthetic `scroll` events or read-only `GET` cursor paging via `bp eval` (see [`docs/real-firefox.md`](docs/real-firefox.md#background-tabs--infinite-scroll)).
 - **Leaves your tabs alone**: `bp session destroy` ends the BiDi session (`session.end`) and closes **only** the tabs `bp` opened; pre-existing tabs and Firefox itself stay open. `bp tabs close` likewise refuses to close user tabs.
-- **Disabling the remote port**: quit Firefox (`Cmd+Q`) and launch it normally without `--remote-debugging-port`.
+- **Never left in robot mode by `--relaunch`**: when the last `bp` session on a Firefox that `bp` relaunched with the port is destroyed (or the daemon shuts down or reaps it), `bp` quits that Firefox gracefully and, if it was running before, starts it again normally (no port) with your session restored. A Firefox you started with the port yourself is left as it is: quit it (`Cmd+Q`) and reopen it normally to turn the port off.
 - **Never stores credentials or cookies**: `storage save` and `storage load` are disabled for `real-firefox` and fail with an explicit error.
 - **Supported commands**: `session create|list|destroy`, `navigate`, `back`, `text`, `snapshot` (with `@e1` refs), `eval`, `click`, `type`, `press`, `hover`, `scroll`, `fill`, `wait`, `screenshot` (incl. `--full-page` and `-o`), `console`, `network` (scoped to `bp`-owned tabs only), and `tabs` (`list|new|switch|close`).
 - **Unsupported commands** (raise a clear runtime error): `storage save`, `storage load`, `drag`, `select`, `upload`, `dialog`, `resize`, `emulate-media`, `download list|save`, `electron-eval`, and `--frame` iframe scoping.

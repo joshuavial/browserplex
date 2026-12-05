@@ -14,7 +14,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && npm run build:firefox-ext",
     "start": "node dist/mcp/server.js",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -22,7 +22,10 @@
     "test:integration": "vitest run src/__tests__/integration.test.ts",
     "test:real-firefox": "REAL_FIREFOX_TEST=1 vitest run src/__tests__/real-firefox-live.test.ts",
     "test:real-chrome": "REAL_CHROME_TEST=1 vitest run src/__tests__/real-chrome-live.test.ts",
-    "prepublishOnly": "npm run build && npm test"
+    "test:firefox-ext": "FIREFOX_EXT_TEST=1 vitest run src/__tests__/firefox-ext-live.test.ts",
+    "prepublishOnly": "npm run build && npm test",
+    "build:firefox-ext": "rm -f dist/browserplex-firefox.xpi && mkdir -p dist && cd firefox-ext && zip -qr -X ../dist/browserplex-firefox.xpi manifest.json background.js",
+    "sign:firefox": "test -n \"$AMO_JWT_ISSUER\" && test -n \"$AMO_JWT_SECRET\" || { echo \"set AMO_JWT_ISSUER and AMO_JWT_SECRET\" >&2; exit 1; }; npx --yes web-ext@8 sign --source-dir firefox-ext --artifacts-dir dist --channel unlisted --api-key \"$AMO_JWT_ISSUER\" --api-secret \"$AMO_JWT_SECRET\""
   },
   "keywords": [
     "mcp",

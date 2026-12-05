@@ -47,8 +47,9 @@ function tauriSession(s: BrowserSession) {
   return s.type === "tauri" ? s.tauri : undefined;
 }
 
+/** Driver for the user's own Firefox: real-firefox (WebDriver BiDi) or firefox-ext (bp WebExtension). */
 function realFirefoxSession(s: BrowserSession) {
-  return s.type === "real-firefox" ? s.realFirefox : undefined;
+  return s.type === "real-firefox" || s.type === "firefox-ext" ? s.realFirefox : undefined;
 }
 
 function realChromeSession(s: BrowserSession) {
@@ -57,7 +58,7 @@ function realChromeSession(s: BrowserSession) {
 
 function rejectRealFirefoxFrame(frame: string[] | undefined): void {
   if (frame && frame.length > 0) {
-    throw new Error("iframe --frame scoping is not supported for real-firefox sessions");
+    throw new Error("iframe --frame scoping is not supported for real-firefox or firefox-ext sessions");
   }
 }
 
@@ -65,8 +66,8 @@ function requirePageBacked(s: BrowserSession, action: string): void {
   if (s.type === "tauri") {
     throw new Error(`${action} is not supported for tauri sessions`);
   }
-  if (s.type === "real-firefox") {
-    throw new Error(`${action} is not supported for real-firefox sessions`);
+  if (s.type === "real-firefox" || s.type === "firefox-ext") {
+    throw new Error(`${action} is not supported for ${s.type} sessions`);
   }
 }
 
@@ -188,9 +189,9 @@ export async function sessionCreate(args: {
 }): Promise<ActionResult> {
   const browserType = args.type ?? defaultBrowserType();
   // All browser types default to headless; `headed` (or headless:false) opts into a visible window.
-  // Electron always opens a real window regardless; real-firefox / real-chrome attach to a running browser.
+  // Electron always opens a real window regardless; real-firefox / real-chrome / firefox-ext attach to a running browser.
   const useHeadless =
-    browserType === "electron" || browserType === "real-firefox" || browserType === "real-chrome"
+    browserType === "electron" || browserType === "real-firefox" || browserType === "real-chrome" || browserType === "firefox-ext"
       ? false
       : resolveHeadless(args);
   const launch =
@@ -228,9 +229,19 @@ export async function sessionCreate(args: {
         }
       : undefined;
   const created = await sessionManager.create(args.name, browserType, useHeadless, launch);
-  if (browserType === "real-firefox" && created.realFirefox) {
+  if (browserType === "firefox-ext") {
     return {
-      text: `Created real-firefox session '${args.name}' (attached to ${created.realFirefox.wsUrl})`,
+      text: `Created firefox-ext session '${args.name}' (a background tab in your Firefox, driven by the bp extension)`,
+      data: { name: args.name, type: browserType },
+    };
+  }
+  if (created.realFirefox?.kind === "real-firefox") {
+    return {
+      text:
+        `Created real-firefox session '${args.name}' (attached to ${created.realFirefox.wsUrl})\n` +
+        `Warning: real-firefox needs Firefox's remote-debugging port, which puts Firefox in robot mode ` +
+        `(navigator.webdriver is true; Cloudflare and similar sites challenge or block it). ` +
+        `Prefer --browser firefox-ext for your everyday Firefox.`,
       data: { name: args.name, type: browserType, wsUrl: created.realFirefox.wsUrl },
     };
   }
@@ -276,7 +287,7 @@ export async function storageSave(args: {
   name?: string;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  if (s.type === "real-firefox" || s.type === "real-chrome") {
+  if (s.type === "real-firefox" || s.type === "real-chrome" || s.type === "firefox-ext") {
     throw new Error(
       `storage_save is not supported for ${s.type} sessions (${s.type} never exports or stores cookies, storage state, or credentials)`,
     );
@@ -299,7 +310,7 @@ export async function storageLoad(args: {
   if (browserType === "tauri") {
     throw new Error("storage_load is not supported for tauri sessions");
   }
-  if (browserType === "real-firefox" || browserType === "real-chrome") {
+  if (browserType === "real-firefox" || browserType === "real-chrome" || browserType === "firefox-ext") {
     throw new Error(
       `storage_load is not supported for ${browserType} sessions (${browserType} never imports or stores cookies, storage state, or credentials)`,
     );
@@ -989,8 +1000,8 @@ export async function browserConsoleMessages(args: {
   clear?: boolean;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  if (s.type === "tauri") {
-    throw new Error("browser_console_messages is not supported for tauri sessions");
+  if (s.type === "tauri" || s.type === "firefox-ext") {
+    throw new Error(`browser_console_messages is not supported for ${s.type} sessions`);
   }
   const messages = [...s.consoleMessages];
   if (args.clear) {
@@ -1008,8 +1019,8 @@ export async function browserNetworkRequests(args: {
   clear?: boolean;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  if (s.type === "tauri") {
-    throw new Error("browser_network_requests is not supported for tauri sessions");
+  if (s.type === "tauri" || s.type === "firefox-ext") {
+    throw new Error(`browser_network_requests is not supported for ${s.type} sessions`);
   }
   const requests = [...s.networkRequests];
   if (args.clear) {

@@ -1,0 +1,15 @@
+{
+  "manifest_version": 2,
+  "name": "Browserplex (bp)",
+  "version": "0.1.0",
+  "description": "Lets the bp CLI drive background tabs in this Firefox without remote-debugging (robot) mode. Off until you turn it on with the toolbar button.",
+  "browser_specific_settings": {
+    "gecko": { "id": "browserplex@browserplex", "strict_min_version": "115.0" }
+  },
+  "permissions": ["tabs", "nativeMessaging", "storage", "<all_urls>"],
+  "background": { "scripts": ["background.js"], "persistent": true },
+  "browser_action": {
+    "default_title": "bp control: OFF (click to turn on)",
+    "default_area": "navbar"
+  }
+}

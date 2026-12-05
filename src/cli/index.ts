@@ -30,6 +30,16 @@ async function main(): Promise<number> {
   if (argv[0] === "serve") return serve();
   if (argv[0] === "daemon" && argv[1] === "status") return status();
   if (argv[0] === "daemon" && argv[1] === "stop") return stop();
+  if (argv[0] === "firefox-ext" && argv[1] === "install-host") {
+    const { installHost } = await import("../firefox-ext/install.js");
+    const { launcher, manifest } = await installHost();
+    // eslint-disable-next-line no-console
+    console.log(
+      `Installed the bp Firefox native host.\n  launcher: ${launcher}\n  manifest: ${manifest}\n` +
+        "Restart Firefox, then click the bp toolbar button to turn control ON. Re-run after upgrading Node or moving bp.",
+    );
+    return 0;
+  }
 
   // Command parsing handles per-command help in a value-slot-aware way (a -h/--help in flag
   // position sets parsed.help); a -h after `--` or as a flag value is NOT help.

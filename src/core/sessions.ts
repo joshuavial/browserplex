@@ -3,6 +3,7 @@ import type { BrowserSession, BrowserType, SessionInfo, ConsoleMessage, NetworkR
 import { launchTauri, type TauriSession } from './tauri.js';
 import { connectRealFirefox, type RealFirefoxSession } from './real-firefox.js';
 import { connectRealChrome, type RealChromeSession } from './real-chrome.js';
+import { connectFirefoxExt, type FirefoxExtSession } from './firefox-ext.js';
 import { redactInventoryUrl } from './url.js';
 
 type LaunchOptions = ChromiumLaunchOptions | ElectronLaunchOptions | TauriLaunchOptions | RealFirefoxLaunchOptions | RealChromeLaunchOptions;
@@ -19,17 +20,17 @@ class SessionManager {
       throw new Error(`Session '${name}' already exists`);
     }
 
-    if ((type === 'real-firefox' || type === 'real-chrome') && storageState !== undefined) {
+    if ((type === 'real-firefox' || type === 'real-chrome' || type === 'firefox-ext') && storageState !== undefined) {
       throw new Error(
         `storage_load is not supported for ${type} sessions (${type} never imports or stores cookies, storage state, or credentials)`,
       );
     }
 
-    let browser: Browser | BrowserContext | ElectronApplication | TauriSession | RealFirefoxSession | RealChromeSession;
+    let browser: Browser | BrowserContext | ElectronApplication | TauriSession | RealFirefoxSession | RealChromeSession | FirefoxExtSession;
     let context: BrowserContext;
     let page: Page;
     let tauri: TauriSession | undefined;
-    let realFirefox: RealFirefoxSession | undefined;
+    let realFirefox: RealFirefoxSession | FirefoxExtSession | undefined;
     let realChrome: RealChromeSession | undefined;
     let sessionRef: BrowserSession | undefined;
 
@@ -42,7 +43,12 @@ class SessionManager {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const contextOptions = { acceptDownloads: true, ...(storageState ? { storageState: storageState as any } : {}) };
 
-    if (type === 'real-chrome') {
+    if (type === 'firefox-ext') {
+      realFirefox = await connectFirefoxExt();
+      browser = realFirefox;
+      context = undefined as unknown as BrowserContext;
+      page = undefined as unknown as Page;
+    } else if (type === 'real-chrome') {
       const chromeLaunch = (launch as RealChromeLaunchOptions | undefined) ?? {};
       realChrome = await connectRealChrome(
         { ...chromeLaunch, sessionName: name },
@@ -120,7 +126,7 @@ class SessionManager {
       throw new Error(`Unknown browser type: ${type}`);
     }
 
-    if (type !== 'tauri' && type !== 'real-firefox' && type !== 'real-chrome') {
+    if (type !== 'tauri' && type !== 'real-firefox' && type !== 'real-chrome' && type !== 'firefox-ext') {
       // Set up console message listener
       page.on('console', (msg) => {
         consoleMessages.push({
@@ -220,7 +226,7 @@ class SessionManager {
     try {
       if (session.type === 'real-chrome' && session.realChrome) {
         await session.realChrome.close();
-      } else if (session.type === 'real-firefox' && session.realFirefox) {
+      } else if ((session.type === 'real-firefox' || session.type === 'firefox-ext') && session.realFirefox) {
         await session.realFirefox.close();
       } else if (session.type === 'tauri' && session.tauri) {
         await session.tauri.close();
@@ -248,7 +254,7 @@ class SessionManager {
         url: redactInventoryUrl(
           session.type === 'tauri'
             ? String(session.tauri?.hello.href ?? "")
-            : session.type === 'real-firefox'
+            : session.type === 'real-firefox' || session.type === 'firefox-ext'
             ? String(session.realFirefox?.currentUrl() ?? "")
             : session.type === 'real-chrome'
             ? String(session.realChrome?.currentUrl() ?? "")

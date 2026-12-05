@@ -2,10 +2,11 @@ import type { Browser, BrowserContext, Page, ElectronApplication, Download } fro
 import type { TauriLaunchOptions, TauriSession } from './tauri.js';
 import type { RealFirefoxLaunchOptions, RealFirefoxSession } from './real-firefox.js';
 import type { RealChromeLaunchOptions, RealChromeSession } from './real-chrome.js';
+import type { FirefoxExtSession } from './firefox-ext.js';
 
-export type BrowserType = 'chromium' | 'firefox' | 'webkit' | 'camoufox' | 'electron' | 'tauri' | 'real-firefox' | 'real-chrome';
+export type BrowserType = 'chromium' | 'firefox' | 'webkit' | 'camoufox' | 'electron' | 'tauri' | 'real-firefox' | 'real-chrome' | 'firefox-ext';
 
-export const BROWSER_TYPES: readonly BrowserType[] = ['chromium', 'firefox', 'webkit', 'camoufox', 'electron', 'tauri', 'real-firefox', 'real-chrome'];
+export const BROWSER_TYPES: readonly BrowserType[] = ['chromium', 'firefox', 'webkit', 'camoufox', 'electron', 'tauri', 'real-firefox', 'real-chrome', 'firefox-ext'];
 
 /** Browser used when none is given: $BROWSERPLEX_BROWSER, else camoufox (passes bot walls chromium stalls on). */
 export function defaultBrowserType(): BrowserType {
@@ -86,11 +87,12 @@ export interface RefMap {
 export interface BrowserSession {
   name: string;
   type: BrowserType;
-  browser: Browser | BrowserContext | ElectronApplication | TauriSession | RealFirefoxSession | RealChromeSession;
+  browser: Browser | BrowserContext | ElectronApplication | TauriSession | RealFirefoxSession | RealChromeSession | FirefoxExtSession;
   context: BrowserContext;
   page: Page;
   tauri?: TauriSession;
-  realFirefox?: RealFirefoxSession;
+  /** Set for real-firefox (WebDriver BiDi) and firefox-ext (bp WebExtension) sessions. */
+  realFirefox?: RealFirefoxSession | FirefoxExtSession;
   realChrome?: RealChromeSession;
   createdAt: Date;
   /** Last time a command targeted this session (stamped on create and on every daemon request). */

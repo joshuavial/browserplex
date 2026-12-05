@@ -51,7 +51,7 @@ export const COMMANDS: CommandSpec[] = [
     tool: "session_create",
     positionals: [{ key: "name", required: true, desc: "session name" }],
     flags: {
-      browser: { key: "type", type: "string", alias: "b", desc: "camoufox (default, or $BROWSERPLEX_BROWSER)|chromium|firefox|webkit|electron|tauri|real-firefox|real-chrome" },
+      browser: { key: "type", type: "string", alias: "b", desc: "camoufox (default, or $BROWSERPLEX_BROWSER)|chromium|firefox|webkit|electron|tauri|firefox-ext|real-firefox|real-chrome" },
       headless: { type: "boolean", desc: "run headless (default)" },
       headed: { type: "boolean", desc: "open a visible window (any browser type)" },
       "browser-arg": { key: "browserArgs", type: "string[]", desc: "chromium: process arg (repeatable)" },
@@ -568,6 +568,7 @@ export function topUsage(): string {
   lines.push("  serve                  Run the daemon in the foreground");
   lines.push("  daemon status          Show daemon status");
   lines.push("  daemon stop            Stop the running daemon");
+  lines.push("  firefox-ext install-host  Register the native host for the bp Firefox extension");
   lines.push("", "Global: -s/--session <name>, --json, -h/--help");
   return lines.join("\n");
 }
