@@ -282,7 +282,10 @@ export async function connectFirefoxExt(): Promise<FirefoxExtSession> {
     const all = await extCommand<Array<{ tabId: number; url: string; active: boolean }>>("list", {});
     // Forget tabs the user closed by hand, so the last-tab guard and the fallback target stay right.
     for (const id of [...owned]) if (!all.some((t) => t.tabId === id)) owned.splice(owned.indexOf(id), 1);
-    if (owned.length > 0 && !owned.includes(activeTab)) activeTab = owned[0];
+    if (owned.length > 0 && !owned.includes(activeTab)) {
+      activeTab = owned[0];
+      activeUrl = all.find((t) => t.tabId === activeTab)?.url || activeUrl;
+    }
     return owned.map((id) => all.find((t) => t.tabId === id)!);
   }
 

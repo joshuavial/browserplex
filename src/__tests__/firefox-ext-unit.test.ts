@@ -98,9 +98,11 @@ describe("firefox-ext daemon link and session", () => {
     const ext = fakeExtension()!;
     await actions.sessionCreate({ name: "pruned", type: "firefox-ext" });
     await actions.browserTabs({ session: "pruned", action: "new" });
-    ext.tabs.delete(10); // the user closes bp's first tab in Firefox
+    ext.tabs.set(10, "http://127.0.0.1:1/first");
+    ext.tabs.delete(11); // the user closes bp's active (second) tab in Firefox
     await expect(actions.browserTabs({ session: "pruned", action: "close" })).rejects.toThrow(/last bp-owned tab/);
-    expect(ext.tabs.has(11)).toBe(true);
+    expect(ext.tabs.has(10)).toBe(true);
+    expect(sessionManager.list().find((x) => x.name === "pruned")?.url).toBe("http://127.0.0.1:1/first");
   });
 
   it("fails pending commands when the extension disconnects, and explains how to connect", async () => {

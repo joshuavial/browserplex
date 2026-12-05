@@ -1999,7 +1999,16 @@ export async function connectRealFirefox(
     } catch {
       // Ignore cleanup errors
     }
-    await releaseRelaunch().catch((e) => console.error(`[real-firefox] ${e instanceof Error ? e.message : String(e)}`));
+    const restoreErr = await releaseRelaunch().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    if (restoreErr) {
+      // Firefox may still be in robot mode with no session left to destroy: say so to the caller.
+      throw new RealFirefoxRestoreError(
+        `${err instanceof Error ? err.message : String(err)}; ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+      );
+    }
     throw err;
   }
 
