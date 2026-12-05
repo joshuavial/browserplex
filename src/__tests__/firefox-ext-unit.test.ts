@@ -94,6 +94,15 @@ describe("firefox-ext daemon link and session", () => {
     expect(ext.seen.filter((s) => s.cmd === "close").map((s) => s.args.tabId)).toEqual([10, 11]);
   });
 
+  it("forgets tabs the user closed by hand before guarding the last tab", async () => {
+    const ext = fakeExtension()!;
+    await actions.sessionCreate({ name: "pruned", type: "firefox-ext" });
+    await actions.browserTabs({ session: "pruned", action: "new" });
+    ext.tabs.delete(10); // the user closes bp's first tab in Firefox
+    await expect(actions.browserTabs({ session: "pruned", action: "close" })).rejects.toThrow(/last bp-owned tab/);
+    expect(ext.tabs.has(11)).toBe(true);
+  });
+
   it("fails pending commands when the extension disconnects, and explains how to connect", async () => {
     const ext = fakeExtension()!;
     const pending = extCommand("hang", {});

@@ -1450,10 +1450,21 @@ export async function connectRealFirefox(
   }
 
   /** A relaunch whose BiDi endpoint never came up must not leave Firefox in remote mode either. */
+  /** The pid of the Firefox bp relaunched, found by profile lock (or the sole running Firefox); 0 if it is gone. */
+  async function relaunchedOwnerPid(entry: { profileDir?: string }): Promise<number> {
+    const pids = entry.profileDir ? await findProfileOwnerPids(entry.profileDir) : await findRunningPids(firefoxApp);
+    if (pids.length > 1) {
+      throw new RealFirefoxRestoreError(
+        `Cannot tell which Firefox (pids ${pids.join(", ")}) bp relaunched with --remote-debugging-port; quit Firefox (Cmd+Q) and reopen it normally.`,
+      );
+    }
+    return pids[0] ?? 0;
+  }
+
   async function undoFailedRelaunch(entry: { profileDir?: string; wasRunning: boolean }, startError: string): Promise<never> {
     try {
-      const pids = entry.profileDir ? await findProfileOwnerPids(entry.profileDir) : await findRunningPids(firefoxApp);
-      if (pids.length === 1) await undoRelaunch(entry, pids[0]);
+      // With no owner left (the remote-mode start crashed) undoRelaunch still restarts a Firefox that was running.
+      await undoRelaunch(entry, await relaunchedOwnerPid(entry));
     } catch (e) {
       throw new RealFirefoxRestoreError(`${startError} ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -1762,7 +1773,8 @@ export async function connectRealFirefox(
     if (--relaunchEntry.users > 0) return;
     relaunchedEndpoints.delete(wsUrl);
     try {
-      await undoRelaunch(relaunchEntry, firefoxPid);
+      // A failed session.new leaves firefoxPid unknown: find the relaunched Firefox by its profile lock.
+      await undoRelaunch(relaunchEntry, firefoxPid || (await relaunchedOwnerPid(relaunchEntry)));
     } catch (e) {
       if (e instanceof RealFirefoxRestoreError) throw e;
       throw new RealFirefoxRestoreError(

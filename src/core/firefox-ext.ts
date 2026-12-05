@@ -280,7 +280,10 @@ export async function connectFirefoxExt(): Promise<FirefoxExtSession> {
 
   async function ownedList(): Promise<Array<{ tabId: number; url: string; active: boolean }>> {
     const all = await extCommand<Array<{ tabId: number; url: string; active: boolean }>>("list", {});
-    return owned.map((id) => all.find((t) => t.tabId === id)).filter((t): t is NonNullable<typeof t> => Boolean(t));
+    // Forget tabs the user closed by hand, so the last-tab guard and the fallback target stay right.
+    for (const id of [...owned]) if (!all.some((t) => t.tabId === id)) owned.splice(owned.indexOf(id), 1);
+    if (owned.length > 0 && !owned.includes(activeTab)) activeTab = owned[0];
+    return owned.map((id) => all.find((t) => t.tabId === id)!);
   }
 
   return {

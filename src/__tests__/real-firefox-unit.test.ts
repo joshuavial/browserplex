@@ -556,6 +556,23 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
 
   });
 
+  it("restarts the user's Firefox normally when the remote-mode relaunch crashes before BiDi", async () => {
+    const prof = await mkdtemp(join(tmpdir(), "bp-ff-relaunch-crash-"));
+    tempDirs.push(prof);
+    const alive = new Set([51515]);
+    const startFirefoxBackground = vi.fn(async () => {}); // remote-mode start dies at once
+    await expect(
+      connectRealFirefox({ sessionName: "crash", profileDir: prof, relaunch: true, startupTimeoutMs: 500 }, undefined, {
+        findRunningFirefoxPids: async () => [...alive],
+        findProfileOwnerPids: async () => [...alive],
+        requestGracefulQuit: async (pid: number) => void alive.delete(pid),
+        isPidAlive: (pid: number) => alive.has(pid),
+        startFirefoxBackground,
+      }),
+    ).rejects.toThrow(/restarted it normally/);
+    expect(startFirefoxBackground).toHaveBeenLastCalledWith(expect.any(String), null, prof);
+  });
+
   it("throws RealFirefoxRestoreError from close when the relaunched Firefox declines to quit", async () => {
     const prof = await mkdtemp(join(tmpdir(), "bp-ff-relaunch-stuck-"));
     tempDirs.push(prof);
