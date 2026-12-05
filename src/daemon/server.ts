@@ -204,6 +204,11 @@ function onConnection(socket: net.Socket): void {
       },
       () => socket.destroy(),
     );
+    if (!extLink) {
+      closing = true;
+      socket.end(safeEncode({ id: typeof parsed.id === "number" ? parsed.id : null, ok: false, error: "another Firefox extension link is already attached" }));
+      return true;
+    }
     // The link is not a client: it must not keep the daemon from idle-exiting.
     if (counted) {
       counted = false;

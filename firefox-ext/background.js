@@ -9,7 +9,8 @@
 "use strict";
 
 const HOST = "browserplex";
-const NAV_TIMEOUT_MS = 30000;
+// Under the daemon's 30s command timeout, so a slow page still answers instead of failing.
+const NAV_TIMEOUT_MS = 25000;
 let enabled = false;
 let port = null;
 const owned = new Set();
@@ -34,12 +35,14 @@ function waitComplete(tabId) {
       browser.tabs.onUpdated.removeListener(onUpdated);
       browser.tabs.get(tabId).then((t) => resolve({ url: t.url }), () => resolve({ url: "" }));
     };
-    const onUpdated = (id, info) => {
-      if (id === tabId && info.status === "complete") done();
+    const onUpdated = (id, info, tab) => {
+      if (id !== tabId) return;
+      // A same-document navigation (fragment, history.pushState entry) changes the url without a new load.
+      if (info.status === "complete" || (info.url && tab.status === "complete")) done();
     };
     // shortcut: pages that never reach "complete" (long polls) return after NAV_TIMEOUT_MS anyway.
     const timer = setTimeout(done, NAV_TIMEOUT_MS);
-    browser.tabs.onUpdated.addListener(onUpdated, { tabId, properties: ["status"] });
+    browser.tabs.onUpdated.addListener(onUpdated, { tabId, properties: ["status", "url"] });
   });
 }
 

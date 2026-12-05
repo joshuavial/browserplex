@@ -9,16 +9,18 @@ import * as actions from "../core/actions.js";
 import { FrameDecoder, encodeFrame } from "../firefox-ext/host.js";
 import { installHost, EXTENSION_ID, NATIVE_HOST_NAME } from "../firefox-ext/install.js";
 
+const liveLinks: Array<{ onClose: () => void }> = [];
+
 /** A fake extension on the far side of the link: answers commands from an in-memory tab table. */
 function fakeExtension() {
   const tabs = new Map<number, string>([[1, "https://user.example/private"]]); // tab 1 is the user's
   let nextTab = 10;
   const seen: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-  let handlers: ReturnType<typeof attachExtensionLink>;
+  let handlers: NonNullable<ReturnType<typeof attachExtensionLink>>;
   let closed = false;
   const answer = (id: number, body: Record<string, unknown>) =>
     setImmediate(() => handlers.onLine(JSON.stringify({ id, ...body })));
-  handlers = attachExtensionLink(
+  const attached = attachExtensionLink(
     (line) => {
       const { id, cmd, args } = JSON.parse(line);
       seen.push({ cmd, args });
@@ -51,17 +53,21 @@ function fakeExtension() {
       closed = true;
     },
   );
+  if (!attached) return null;
+  handlers = attached;
+  liveLinks.push(attached);
   return { tabs, seen, handlers, isClosed: () => closed };
 }
 
 describe("firefox-ext daemon link and session", () => {
   afterEach(async () => {
     await sessionManager.destroyAll();
+    for (const l of liveLinks.splice(0)) l.onClose();
     vi.useRealTimers();
   });
 
   it("drives only its own background tabs and closes only them on destroy", async () => {
-    const ext = fakeExtension();
+    const ext = fakeExtension()!;
     await actions.sessionCreate({ name: "fx", type: "firefox-ext" });
     expect(ext.seen[0]).toEqual({ cmd: "create", args: {} });
 
@@ -89,7 +95,7 @@ describe("firefox-ext daemon link and session", () => {
   });
 
   it("fails pending commands when the extension disconnects, and explains how to connect", async () => {
-    const ext = fakeExtension();
+    const ext = fakeExtension()!;
     const pending = extCommand("hang", {});
     ext.handlers.onClose();
     await expect(pending).rejects.toThrow(/Firefox extension disconnected/);
@@ -101,10 +107,17 @@ describe("firefox-ext daemon link and session", () => {
     await assertion;
   });
 
-  it("a new attach replaces the old link and closes it", async () => {
-    const first = fakeExtension();
-    fakeExtension();
-    expect(first.isClosed()).toBe(true);
+  it("refuses a second link while one is live, and sessions never follow a new link", async () => {
+    const first = fakeExtension()!;
+    expect(fakeExtension()).toBeNull();
+    expect(first.isClosed()).toBe(false);
+
+    await actions.sessionCreate({ name: "bound", type: "firefox-ext" });
+    first.handlers.onClose();
+    const second = fakeExtension()!;
+    await expect(actions.browserText({ session: "bound" })).rejects.toThrow(/disconnected[\s\S]*recreate this session/);
+    expect(second.seen).toEqual([]);
+    second.handlers.onClose();
   });
 });
 

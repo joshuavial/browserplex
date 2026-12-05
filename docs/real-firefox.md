@@ -52,7 +52,8 @@ When `bp session destroy <name>` runs (or the daemon exits/reaps an idle session
 
 1. Browserplex closes **only** the tabs opened by that `bp` session (`browsingContext.close`), leaving all pre-existing user tabs untouched.
 2. Browserplex ends the active BiDi session (`session.end`) and closes the WebSocket.
-3. If this daemon started that Firefox with the port through `--relaunch`, and no other `bp` session still uses it, Browserplex quits it gracefully (the same native quit as `--relaunch`). If Firefox was running before the relaunch, Browserplex arms one-shot session restore and starts it again in the background **without** `--remote-debugging-port`; if it was not running, it stays closed. A failure here is written to the daemon log and the destroy still succeeds. The daemon allows 30 seconds for this on shutdown.
+3. If this daemon started that Firefox with the port through `--relaunch`, and no other `bp` session still uses it, Browserplex quits it gracefully (the same native quit as `--relaunch`). If Firefox was running before the relaunch, Browserplex arms one-shot session restore and starts it again in the background **without** `--remote-debugging-port`; if it was not running, it stays closed. If Firefox will not quit (for example an unsaved-work prompt) or cannot be restarted, `bp session destroy` fails with an error telling you to quit and reopen Firefox yourself; the session is still removed. On daemon shutdown the same error goes to the daemon log; the daemon allows 30 seconds for this.
+   If a `--relaunch` start never exposes WebDriver BiDi within `--startup-timeout`, `bp` undoes it the same way before reporting the failure.
 4. Otherwise Firefox keeps running as it was.
 
 A Firefox you started with `--remote-debugging-port` yourself keeps the port for its lifetime: quit it (`Cmd+Q`) and reopen it normally. If the daemon is killed outright (SIGKILL, crash), it cannot undo a relaunch either.

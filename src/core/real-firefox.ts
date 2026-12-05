@@ -18,6 +18,9 @@ const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
  */
 export const protectedRealFirefoxPids = new Set<number>();
 
+/** bp could not take Firefox back out of remote (robot) mode; `session destroy` reports it. */
+export class RealFirefoxRestoreError extends Error {}
+
 /** Endpoints bp relaunched with --remote-debugging-port, with how many live bp sessions use each. */
 const relaunchedEndpoints = new Map<string, { profileDir?: string; wasRunning: boolean; users: number }>();
 
@@ -1424,6 +1427,39 @@ export async function connectRealFirefox(
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   const startFirefoxBg = deps.startFirefoxBackground ?? defaultStartFirefoxBackground;
 
+  /** Quit a Firefox bp started with the remote port and, if it was running before, start it normally. */
+  async function undoRelaunch(entry: { profileDir?: string; wasRunning: boolean }, pid: number): Promise<void> {
+    if (pid > 0 && isPidAlive(pid)) {
+      await requestGracefulQuit(pid);
+      const deadline = Date.now() + startupTimeoutMs;
+      while (Date.now() < deadline && isPidAlive(pid)) await sleep(150);
+      if (isPidAlive(pid)) {
+        throw new RealFirefoxRestoreError(
+          `Firefox (pid ${pid}) is still running with --remote-debugging-port (robot mode) because it did not quit ` +
+            `(an unsaved-work prompt?). Quit Firefox (Cmd+Q) and reopen it normally.`,
+        );
+      }
+      protectedRealFirefoxPids.delete(pid);
+    }
+    if (!entry.wasRunning) return;
+    if (entry.profileDir) {
+      await armOneShotSessionRestore(entry.profileDir);
+      await clearStaleBidiServerFiles(entry.profileDir);
+    }
+    await startFirefoxBg(firefoxApp, null, entry.profileDir);
+  }
+
+  /** A relaunch whose BiDi endpoint never came up must not leave Firefox in remote mode either. */
+  async function undoFailedRelaunch(entry: { profileDir?: string; wasRunning: boolean }, startError: string): Promise<never> {
+    try {
+      const pids = entry.profileDir ? await findProfileOwnerPids(entry.profileDir) : await findRunningPids(firefoxApp);
+      if (pids.length === 1) await undoRelaunch(entry, pids[0]);
+    } catch (e) {
+      throw new RealFirefoxRestoreError(`${startError} ${e instanceof Error ? e.message : String(e)}`);
+    }
+    throw new Error(`${startError} bp quit that Firefox again${entry.wasRunning ? " and restarted it normally" : ""}.`);
+  }
+
   const tryCandidates = async (
     overrideProfileDir?: string,
   ): Promise<{ ws: WebSocket; wsUrl: string } | null> => {
@@ -1574,7 +1610,8 @@ export async function connectRealFirefox(
         connected = await tryCandidates(resolvedProfileDir);
       }
       if (!connected) {
-        throw new Error(
+        throw await undoFailedRelaunch(
+          relaunched!,
           `Relaunched Firefox profile '${resolvedProfileDir}' with --remote-debugging-port ${targetPort}, ` +
             `but WebDriver BiDi did not become reachable on 127.0.0.1 within ${startupTimeoutMs}ms.`,
         );
@@ -1698,7 +1735,8 @@ export async function connectRealFirefox(
         connected = await tryCandidates(restoreProfileDir);
       }
       if (!connected) {
-        throw new Error(
+        throw await undoFailedRelaunch(
+          relaunched!,
           `Relaunched Firefox${restoreProfileDir ? ` profile '${restoreProfileDir}'` : ""} with --remote-debugging-port ${targetPort}, ` +
             `but WebDriver BiDi did not become reachable on 127.0.0.1 within ${startupTimeoutMs}ms.`,
         );
@@ -1711,6 +1749,28 @@ export async function connectRealFirefox(
   if (relaunched) relaunchedEndpoints.set(wsUrl, { ...relaunched, users: 0 });
   const relaunchEntry = relaunchedEndpoints.get(wsUrl);
   if (relaunchEntry) relaunchEntry.users++;
+  let released = false;
+  /**
+   * browserplex-7i1: never leave the user's Firefox in remote (robot) mode. When the last bp session on a
+   * Firefox that bp itself relaunched with --remote-debugging-port closes, quit it gracefully and, if it
+   * was running before, start it again normally (no port) with its session restored. Throws when that
+   * fails, so `session destroy` tells the user to quit Firefox themselves.
+   */
+  async function releaseRelaunch(): Promise<void> {
+    if (released || !relaunchEntry) return;
+    released = true;
+    if (--relaunchEntry.users > 0) return;
+    relaunchedEndpoints.delete(wsUrl);
+    try {
+      await undoRelaunch(relaunchEntry, firefoxPid);
+    } catch (e) {
+      if (e instanceof RealFirefoxRestoreError) throw e;
+      throw new RealFirefoxRestoreError(
+        `bp could not restart Firefox without --remote-debugging-port (${e instanceof Error ? e.message : String(e)}). ` +
+          `Quit Firefox (Cmd+Q) and reopen it normally.`,
+      );
+    }
+  }
   let nextId = 1;
   const pending = new Map<number, PendingCommand>();
   const ownedContexts = new Set<string>();
@@ -1927,7 +1987,7 @@ export async function connectRealFirefox(
     } catch {
       // Ignore cleanup errors
     }
-    await releaseRelaunch();
+    await releaseRelaunch().catch((e) => console.error(`[real-firefox] ${e instanceof Error ? e.message : String(e)}`));
     throw err;
   }
 
@@ -1936,39 +1996,6 @@ export async function connectRealFirefox(
    * Firefox that bp itself relaunched with --remote-debugging-port closes, quit it gracefully and, if it
    * was running before, start it again normally (no port) with its session restored.
    */
-  let released = false;
-  async function releaseRelaunch(): Promise<void> {
-    if (released || !relaunchEntry) return;
-    released = true;
-    if (--relaunchEntry.users > 0) return;
-    relaunchedEndpoints.delete(wsUrl);
-    try {
-      await undoRelaunch(relaunchEntry);
-    } catch (e) {
-      // Logged to the daemon log; destroy itself still succeeds so the session never sticks.
-      console.error(`[real-firefox] could not restore normal Firefox: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
-  async function undoRelaunch(entry: { profileDir?: string; wasRunning: boolean }): Promise<void> {
-    if (firefoxPid > 0 && isPidAlive(firefoxPid)) {
-      await requestGracefulQuit(firefoxPid);
-      const deadline = Date.now() + startupTimeoutMs;
-      while (Date.now() < deadline && isPidAlive(firefoxPid)) await sleep(150);
-      if (isPidAlive(firefoxPid)) {
-        throw new Error(
-          `Firefox (pid ${firefoxPid}) is still running with --remote-debugging-port after bp tried to quit it; quit Firefox (Cmd+Q) and reopen it normally.`,
-        );
-      }
-      protectedRealFirefoxPids.delete(firefoxPid);
-    }
-    if (!entry.wasRunning) return;
-    if (entry.profileDir) {
-      await armOneShotSessionRestore(entry.profileDir);
-      await clearStaleBidiServerFiles(entry.profileDir);
-    }
-    await startFirefoxBg(firefoxApp, null, entry.profileDir);
-  }
-
   async function callInPage<T>(
     targetCtx: string,
     functionDeclaration: string,

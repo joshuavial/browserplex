@@ -22,6 +22,11 @@ bp CLI ── unix socket ── bp daemon ── same unix socket ── bp-fir
   `dist/firefox-ext/host.js` with the Node that ran the install command. Firefox's native-host manifest
   points at that launcher, never at a bare `node` interpreter. The host dials the daemon's existing unix
   socket (mode 0600, in a 0700 directory) and relays. Nothing listens on TCP.
+- One Firefox at a time: while one extension link is attached, the daemon refuses another (say a
+  second profile with control on); it gets in once the first drops. A session stays bound to the link it
+  was created on: if control is turned off or Firefox quits, its commands fail and it must be recreated.
+- `firefox-ext` is a `bp` CLI type. The MCP server does not offer it, because the extension connects to
+  the bp daemon, not to an MCP server process.
 - The daemon spawns on demand as usual. While control is on, the host redials every second, so it
   reconnects after the daemon idle-exits and the next `bp` command starts it again.
 
@@ -79,7 +84,8 @@ Differences from a Playwright page:
   `form.requestSubmit()`. `press` dispatches key events to the focused element only, so browser
   default actions (Tab focus moves, shortcuts) do not happen.
 - `scroll` uses `scrollBy` and then fires a `scroll` event, so it works in background tabs.
-- `navigate` and `back` wait for the tab's load to complete, up to 30 seconds.
+- `navigate` and `back` wait for the tab's load to complete (or for a same-document URL change), up to
+  25 seconds.
 
 Unsupported (clear runtime error): `storage save|load`, `console`, `network`, `drag`, `select`,
 `upload`, `dialog`, `resize`, `emulate-media`, `download list|save`, `electron-eval`, `--frame`.

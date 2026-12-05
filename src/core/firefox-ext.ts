@@ -47,18 +47,16 @@ let nextId = 1;
 const linkWaiters = new Set<() => void>();
 
 /**
- * Register a freshly attached native-host connection as the extension link (replacing any older one).
- * Returns the handlers the socket owner must call for each later line and on close.
+ * Register a freshly attached native-host connection as the extension link. Returns null while another
+ * link is live: one Firefox at a time, so a second profile with control on can never take over (its host
+ * keeps redialing and gets in once the first link drops). Otherwise returns the handlers the socket owner
+ * must call for each later line and on close.
  */
 export function attachExtensionLink(write: (line: string) => void, close: () => void): {
   onLine: (line: string) => void;
   onClose: () => void;
-} {
-  if (link) {
-    const old = link;
-    failAll(old, "Firefox extension link was replaced by a new connection");
-    old.close();
-  }
+} | null {
+  if (link) return null;
   const mine: Link = { write, close, pending: new Map() };
   link = mine;
   for (const wake of linkWaiters) wake();
@@ -123,9 +121,12 @@ async function waitForLink(timeoutMs: number): Promise<Link> {
 
 /** Send one command to the extension over the current link. */
 export async function extCommand<T = unknown>(cmd: string, args: Record<string, unknown> = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
-  const l = await waitForLink(LINK_WAIT_MS);
+  return sendOn<T>(await waitForLink(LINK_WAIT_MS), cmd, args, timeoutMs);
+}
+
+function sendOn<T>(l: Link, cmd: string, args: Record<string, unknown>, timeoutMs: number): Promise<T> {
   // The link can drop while we waited for it; never queue on a dead link (it would only time out).
-  if (l !== link) throw new Error(DISCONNECTED);
+  if (l !== link) return Promise.reject(new Error(DISCONNECTED));
   const id = nextId++;
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -237,6 +238,12 @@ const PAGE_SIZE_FN = `() => ({
 
 /** Open a firefox-ext session: one background tab owned by bp in the user's Firefox. */
 export async function connectFirefoxExt(): Promise<FirefoxExtSession> {
+  // Bound to the link it was created on: tab ids mean nothing to another Firefox or extension instance.
+  const bound = await waitForLink(LINK_WAIT_MS);
+  const extCommand = <T = unknown>(cmd: string, args: Record<string, unknown> = {}, timeoutMs = DEFAULT_TIMEOUT_MS) =>
+    link === bound
+      ? sendOn<T>(bound, cmd, args, timeoutMs)
+      : Promise.reject(new Error(`${DISCONNECTED}; destroy and recreate this session after turning bp control back on`));
   const created = await extCommand<{ tabId: number; url: string }>("create", {});
   const owned: number[] = [created.tabId];
   let activeTab = created.tabId;
@@ -410,6 +417,11 @@ export async function connectFirefoxExt(): Promise<FirefoxExtSession> {
       const act = opts.action ?? "list";
       if (act === "new") {
         const t = await extCommand<{ tabId: number; url: string }>("create", opts.url ? { url: opts.url } : {});
+        if (closed) {
+          // The session was destroyed while this tab loaded: do not leave it behind.
+          await extCommand("close", { tabId: t.tabId }, 5_000).catch(() => {});
+          throw new Error("Session was destroyed while the new tab was opening");
+        }
         owned.push(t.tabId);
         activeTab = t.tabId;
         activeUrl = t.url || opts.url || "about:blank";

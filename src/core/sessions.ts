@@ -1,7 +1,7 @@
 import { chromium, firefox, webkit, _electron, type Browser, type BrowserContext, type Page, type ElectronApplication } from 'playwright';
 import type { BrowserSession, BrowserType, SessionInfo, ConsoleMessage, NetworkRequest, DownloadRecord, ChromiumLaunchOptions, ElectronLaunchOptions, TauriLaunchOptions, RealFirefoxLaunchOptions, RealChromeLaunchOptions } from './types.js';
 import { launchTauri, type TauriSession } from './tauri.js';
-import { connectRealFirefox, type RealFirefoxSession } from './real-firefox.js';
+import { connectRealFirefox, RealFirefoxRestoreError, type RealFirefoxSession } from './real-firefox.js';
 import { connectRealChrome, type RealChromeSession } from './real-chrome.js';
 import { connectFirefoxExt, type FirefoxExtSession } from './firefox-ext.js';
 import { redactInventoryUrl } from './url.js';
@@ -240,7 +240,9 @@ class SessionManager {
           await (session.browser as Browser).close();
         }
       }
-    } catch {
+    } catch (e) {
+      // The session is gone either way, but a Firefox left in robot mode is reported, never swallowed.
+      if (e instanceof RealFirefoxRestoreError) throw e;
       // Browser may already be closed
     }
   }
@@ -273,8 +275,8 @@ class SessionManager {
     for (const name of names) {
       try {
         await this.destroy(name);
-      } catch {
-        // Ignore errors during cleanup
+      } catch (e) {
+        if (e instanceof RealFirefoxRestoreError) console.error(`[sessions] ${e.message}`);
       }
     }
   }

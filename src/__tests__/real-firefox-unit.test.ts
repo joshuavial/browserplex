@@ -15,6 +15,7 @@ import {
   discoverBidiWsUrls,
   parseProfilesIni,
   protectedRealFirefoxPids,
+  RealFirefoxRestoreError,
   resolveDefaultProfileFromIni,
   resolveLsofBinary,
   validateLoopbackWsUrl,
@@ -526,6 +527,60 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     expect(startFirefoxBackground).toHaveBeenCalledTimes(2);
     expect(startFirefoxBackground).toHaveBeenLastCalledWith(expect.any(String), null, prof);
     expect((await readFile(join(prof, "prefs.js"), "utf8")).match(/resume_session_once/g)).toHaveLength(2);
+  });
+
+  it("restores normal Firefox when a relaunch never exposes BiDi, and reports a declined quit on destroy", async () => {
+    const prof = await mkdtemp(join(tmpdir(), "bp-ff-relaunch-fail-"));
+    tempDirs.push(prof);
+    let owner = 51515;
+    const alive = new Set([owner]);
+    const requestGracefulQuit = vi.fn(async (pid: number) => {
+      alive.delete(pid);
+    });
+    const startFirefoxBackground = vi.fn(async (_app: string, port: number | null) => {
+      owner = port === null ? 70002 : 70001; // remote-mode start never opens BiDi
+      alive.add(owner);
+    });
+    const deps = {
+      findRunningFirefoxPids: async () => [...alive],
+      findProfileOwnerPids: async () => (alive.has(owner) ? [owner] : []),
+      requestGracefulQuit,
+      isPidAlive: (pid: number) => alive.has(pid),
+      startFirefoxBackground,
+    };
+    await expect(
+      connectRealFirefox({ sessionName: "slow", profileDir: prof, relaunch: true, startupTimeoutMs: 800 }, undefined, deps),
+    ).rejects.toThrow(/did not become reachable[\s\S]*bp quit that Firefox again and restarted it normally/);
+    expect(requestGracefulQuit.mock.calls.map((c) => c[0])).toEqual([51515, 70001]);
+    expect(startFirefoxBackground).toHaveBeenLastCalledWith(expect.any(String), null, prof);
+
+  });
+
+  it("throws RealFirefoxRestoreError from close when the relaunched Firefox declines to quit", async () => {
+    const prof = await mkdtemp(join(tmpdir(), "bp-ff-relaunch-stuck-"));
+    tempDirs.push(prof);
+    const alive = new Set([51515]);
+    let srv: Awaited<ReturnType<typeof startFakeBidiServer>> | undefined;
+    const session = await connectRealFirefox(
+      { sessionName: "stuck", profileDir: prof, relaunch: true, startupTimeoutMs: 600 },
+      undefined,
+      {
+        findRunningFirefoxPids: async () => [51515],
+        findProfileOwnerPids: async () => (alive.has(51515) ? [51515] : []),
+        requestGracefulQuit: async (pid: number) => {
+          if (pid === 51515) alive.delete(pid); // the original quits; the remote-mode one (99991) refuses
+        },
+        isPidAlive: (pid: number) => alive.has(pid),
+        startFirefoxBackground: async (_app: string, port: number | null) => {
+          if (port === null) return;
+          srv = await startFakeBidiServer();
+          fakeServers.push(srv);
+          alive.add(99991);
+          await writeFile(join(prof, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srv.port }));
+        },
+      },
+    );
+    await expect(session.close()).rejects.toThrow(RealFirefoxRestoreError);
   });
 
   it("never quits unrelated running profiles whose owner is known on --firefox-profile --relaunch and refuses ambiguous default --relaunch", async () => {
