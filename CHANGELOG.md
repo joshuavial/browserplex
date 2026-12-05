@@ -9,6 +9,12 @@
   strictly in the background (`Target.createTarget` with `background: true`), reuses Playwright `Page` actions,
   isolates `tabs`/`console`/`network` from pre-existing user tabs, rejects `storage save`/`load`, and closes
   only `bp`-opened tabs on `session destroy` without quitting or relaunching Chrome.
+- **`firefox-ext` browser type:** drive your everyday Firefox through a bp WebExtension
+  (`firefox-ext/`, MV2) and a native-messaging host (`bp firefox-ext install-host`) relayed over the
+  daemon's unix socket. No remote-debugging port, so no WebDriver robot mode (`navigator.webdriver`
+  stays `false`). Toolbar button turns control on and off (off by default); bp opens and drives only
+  its own background tabs. `npm run build` also produces the unsigned `dist/browserplex-firefox.xpi`;
+  `npm run sign:firefox` signs it with `AMO_JWT_ISSUER`/`AMO_JWT_SECRET`. See `docs/firefox-ext.md`.
 - **`bp emulate-media --color-scheme dark|light|no-preference|system`** (MCP `browser_emulate_media`):
   calls Playwright `page.emulateMedia` on the session's current page without a new context or
   navigation. `system` clears the emulation so the page follows the OS appearance.
@@ -22,6 +28,10 @@
 ### Fixed
 - `bp type --submit` no longer times out with "Timeout waiting for <selector>" when Enter submits the form and
   the page navigates away before bp checks whether the submit fired.
+- **real-firefox never leaves Firefox in robot mode after `--relaunch`:** when the last session on a
+  Firefox bp relaunched with `--remote-debugging-port` ends (destroy, reaper or daemon shutdown), bp
+  quits it and restarts it normally with the session restored. `session create` now warns that
+  real-firefox puts Firefox in robot mode and points to `firefox-ext`.
 - **Drain `bp` CLI stdout/stderr before exit:** piped `bp` output larger than the 64 KiB OS pipe
   buffer (e.g. a 200 KB `bp eval` string) now flushes completely instead of truncating silently at
   65,536 bytes, and daemon IPC requests/responses exceeding `MAX_LINE_BYTES` (16 MiB) fail loudly

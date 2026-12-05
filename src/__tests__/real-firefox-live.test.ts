@@ -22,6 +22,7 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwaway headless profile)", () => {
   let profileDir = "";
   let relaunchProfileDir = "";
+  let normalRestartProfile: string | undefined;
   let outDir = "";
   let firefoxProc: ChildProcess | undefined;
   let extraProcs: ChildProcess[] = [];
@@ -434,6 +435,16 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
         'user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);',
         'user_pref("browser.startup.homepage_override.mstone", "ignore");',
         'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);',
+        // A fresh profile otherwise sometimes opens Firefox's onboarding page (firefox.com/.../m/shape/)
+        // and about:home on the relaunch instead of restoring the session (seen on Firefox 161).
+        'user_pref("startup.homepage_welcome_url", "");',
+        'user_pref("startup.homepage_welcome_url.additional", "");',
+        'user_pref("browser.aboutwelcome.enabled", false);',
+        // The onboarding page arrives as a remotely enrolled one-time override (Nimbus/Normandy).
+        'user_pref("browser.startup.homepage_override.once", "");',
+        'user_pref("app.normandy.enabled", false);',
+        'user_pref("messaging-system.rsexperimentloader.enabled", false);',
+        'user_pref("datareporting.healthreport.uploadEnabled", false);',
       ].join("\n") + "\n",
     );
 
@@ -472,6 +483,12 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
       undefined,
       {
         startFirefoxBackground: async (app, port, prof) => {
+          if (port === null) {
+            // browserplex-7i1: the normal restart when the session closes.
+            normalRestartProfile = prof;
+            await defaultStartFirefoxBackground(app, null, prof, ["-headless"]);
+            return;
+          }
           expect(port).toBe(0);
           expect(prof).toBe(relaunchProfileDir);
           checkpointsAtQuit = JSON.parse(
@@ -488,9 +505,10 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     expect(checkpointsAtQuit["quit-application"]).toBe(true);
     expect(checkpointsAtQuit["sessionstore-final-state-write-complete"]).toBe(true);
 
-    // Poll tabs briefly to confirm Firefox restored /restored-tab alongside bp's new background tab
+    // Poll tabs to confirm Firefox restored /restored-tab alongside bp's new background tab
+    // (up to 15s: session restore lags well past 6s when the Mac is loaded).
     let tabUrls: string[] = [];
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 75; i++) {
       const list = await session.tabs({ action: "list" });
       tabUrls = (list.data ?? []).map((t) => t.url);
       if (tabUrls.includes(`${baseUrl}/restored-tab`)) break;
@@ -498,6 +516,23 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     }
     expect(tabUrls).toContain(`${baseUrl}/restored-tab`);
 
+    // browserplex-7i1: closing the last session quits the remote-mode Firefox and starts it again
+    // without --remote-debugging-port.
+    const remotePid = (await defaultFindProfileOwnerPids(relaunchProfileDir))[0];
     await session.close();
+    expect(normalRestartProfile).toBe(relaunchProfileDir);
+    let restartedPids: number[] = [];
+    for (let i = 0; i < 100 && (restartedPids.length === 0 || restartedPids.includes(remotePid)); i++) {
+      await sleep(200);
+      restartedPids = await defaultFindProfileOwnerPids(relaunchProfileDir).catch(() => []);
+    }
+    expect(restartedPids.length).toBe(1);
+    expect(restartedPids[0]).not.toBe(remotePid);
+    await sleep(3_000); // let startup finish: a remote agent would have bound its port by now
+    expect(existsSync(join(relaunchProfileDir, "WebDriverBiDiServer.json"))).toBe(false);
+    const listening = await new Promise<string>((res) =>
+      execFile("/usr/sbin/lsof", ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", String(restartedPids[0])], (_e, so) => res(String(so))),
+    );
+    expect(listening.trim()).toBe("");
   }, 180_000);
 });

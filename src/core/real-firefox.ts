@@ -18,6 +18,12 @@ const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
  */
 export const protectedRealFirefoxPids = new Set<number>();
 
+/** bp could not take Firefox back out of remote (robot) mode; `session destroy` reports it. */
+export class RealFirefoxRestoreError extends Error {}
+
+/** Endpoints bp relaunched with --remote-debugging-port, with how many live bp sessions use each. */
+const relaunchedEndpoints = new Map<string, { profileDir?: string; wasRunning: boolean; users: number }>();
+
 export interface RealFirefoxLaunchOptions {
   /** Session name (used in actionable error hints). */
   sessionName?: string;
@@ -52,7 +58,8 @@ export interface RealFirefoxDeps {
   /** Check whether a PID is still alive. */
   isPidAlive?: (pid: number) => boolean;
   /** Start Firefox inactive in the background with --remote-debugging-port <port>. */
-  startFirefoxBackground?: (firefoxApp: string, port: number, profileDir?: string) => Promise<void>;
+  /** `port: null` starts Firefox normally, without --remote-debugging-port (used to undo a --relaunch). */
+  startFirefoxBackground?: (firefoxApp: string, port: number | null, profileDir?: string) => Promise<void>;
 }
 
 export interface RealFirefoxSnapshotResult {
@@ -790,12 +797,12 @@ export async function defaultRequestGracefulQuit(pid: number): Promise<void> {
  */
 export async function defaultStartFirefoxBackground(
   firefoxApp: string,
-  port: number,
+  port: number | null,
   profileDir?: string,
   extraArgs: string[] = [],
   openBin?: string,
 ): Promise<void> {
-  const ffArgs = ["--remote-debugging-port", String(port), ...extraArgs];
+  const ffArgs = port === null ? [...extraArgs] : ["--remote-debugging-port", String(port), ...extraArgs];
   if (profileDir) {
     ffArgs.push("-profile", path.resolve(profileDir), "-no-remote");
   }
@@ -1205,7 +1212,105 @@ export const IN_PAGE_ARIA_HELPERS = `
   }
 `;
 
-interface TargetSpec {
+export const IN_PAGE_ELEMENT_TEXT_FN = `(spec) => {
+              ${IN_PAGE_ARIA_HELPERS}
+              const { element } = findByRefOrSelector(spec);
+              if (!element) return { ok: false, title: document.title, url: location.href, text: "" };
+              return {
+                ok: true,
+                title: document.title,
+                url: location.href,
+                text: (element.innerText ?? element.textContent ?? "").trim(),
+              };
+            }`;
+
+export const IN_PAGE_PAGE_TEXT_FN = `() => ({
+          title: document.title,
+          url: location.href,
+          text: document.body ? (document.body.innerText || "").trim() : "",
+        })`;
+
+export const IN_PAGE_SNAPSHOT_FN = `(opts) => {
+          ${IN_PAGE_ARIA_HELPERS}
+          const root = resolveScopeRoot(opts.selector);
+          if (!root) {
+            return { title: document.title, url: location.href, tree: "(empty)", refs: {} };
+          }
+
+          let refCounter = 0;
+          const refs = {};
+          const counts = new Map();
+          const refsByKey = new Map();
+          const lines = [];
+
+          function track(role, name) {
+            const ref = "e" + (++refCounter);
+            const key = role + ":" + (name || "");
+            const nth = counts.get(key) || 0;
+            counts.set(key, nth + 1);
+            const list = refsByKey.get(key) || [];
+            list.push(ref);
+            refsByKey.set(key, list);
+            const entry = { role, nth };
+            if (name) entry.name = name;
+            if (opts.selector) entry.scopeSelector = opts.selector;
+            if (opts.interactive) entry.interactive = true;
+            if (opts.compact) entry.compact = true;
+            if (typeof opts.maxDepth === "number") entry.maxDepth = opts.maxDepth;
+            refs[ref] = entry;
+            return { ref, nth };
+          }
+
+          walkAccessibleTree(root, opts, ({ el, role, name, depth, shouldHaveRef, isParagraph }) => {
+            const indent = "  ".repeat(depth);
+            if (isParagraph) {
+              const txt = (el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ");
+              if (txt) {
+                lines.push(indent + "- paragraph: " + txt.slice(0, 300));
+              }
+              return;
+            }
+
+            let line = indent + "- " + role;
+            if (name) line += " " + JSON.stringify(name);
+            if (shouldHaveRef) {
+              const { ref, nth } = track(role, name);
+              line += " [ref=" + ref + "]";
+              if (nth > 0) line += " [nth=" + nth + "]";
+            }
+            if (role === "heading") {
+              const m = /^h([1-6])$/i.exec(el.tagName);
+              if (m) line += " [level=" + m[1] + "]";
+            }
+            lines.push(line);
+          });
+
+          // Strip nth from non-duplicate role+name entries (matches snapshot.ts)
+          for (const [, refList] of refsByKey.entries()) {
+            if (refList.length <= 1) {
+              for (const ref of refList) {
+                delete refs[ref].nth;
+              }
+            }
+          }
+
+          const tree = lines.length > 0
+            ? lines.join("\\n")
+            : (opts.interactive ? "(no interactive elements)" : "(empty)");
+          return { title: document.title, url: location.href, tree, refs };
+        }`;
+
+export const IN_PAGE_WAIT_FN = `(spec, desired) => {
+            ${IN_PAGE_ARIA_HELPERS}
+            const { element } = findByRefOrSelector(spec);
+            if (desired === "attached") return Boolean(element);
+            if (desired === "detached") return !element;
+            if (desired === "visible") return Boolean(element && isVisible(element));
+            if (desired === "hidden") return !element || !isVisible(element);
+            return false;
+          }`;
+
+export interface TargetSpec {
   kind: "ref" | "css";
   selector: string;
   role?: string;
@@ -1217,7 +1322,7 @@ interface TargetSpec {
   maxDepth?: number;
 }
 
-function resolveTargetSpec(selector: string, refMap?: RefMap, currentContext?: string): TargetSpec {
+export function resolveTargetSpec(selector: string, refMap?: RefMap, currentContext?: string): TargetSpec {
   const ref = parseRef(selector);
   if (ref) {
     const entry = refMap?.[ref];
@@ -1322,6 +1427,50 @@ export async function connectRealFirefox(
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   const startFirefoxBg = deps.startFirefoxBackground ?? defaultStartFirefoxBackground;
 
+  /** Quit a Firefox bp started with the remote port and, if it was running before, start it normally. */
+  async function undoRelaunch(entry: { profileDir?: string; wasRunning: boolean }, pid: number): Promise<void> {
+    if (pid > 0 && isPidAlive(pid)) {
+      await requestGracefulQuit(pid);
+      const deadline = Date.now() + startupTimeoutMs;
+      while (Date.now() < deadline && isPidAlive(pid)) await sleep(150);
+      if (isPidAlive(pid)) {
+        throw new RealFirefoxRestoreError(
+          `Firefox (pid ${pid}) is still running with --remote-debugging-port (robot mode) because it did not quit ` +
+            `(an unsaved-work prompt?). Quit Firefox (Cmd+Q) and reopen it normally.`,
+        );
+      }
+      protectedRealFirefoxPids.delete(pid);
+    }
+    if (!entry.wasRunning) return;
+    if (entry.profileDir) {
+      await armOneShotSessionRestore(entry.profileDir);
+      await clearStaleBidiServerFiles(entry.profileDir);
+    }
+    await startFirefoxBg(firefoxApp, null, entry.profileDir);
+  }
+
+  /** A relaunch whose BiDi endpoint never came up must not leave Firefox in remote mode either. */
+  /** The pid of the Firefox bp relaunched, found by profile lock (or the sole running Firefox); 0 if it is gone. */
+  async function relaunchedOwnerPid(entry: { profileDir?: string }): Promise<number> {
+    const pids = entry.profileDir ? await findProfileOwnerPids(entry.profileDir) : await findRunningPids(firefoxApp);
+    if (pids.length > 1) {
+      throw new RealFirefoxRestoreError(
+        `Cannot tell which Firefox (pids ${pids.join(", ")}) bp relaunched with --remote-debugging-port; quit Firefox (Cmd+Q) and reopen it normally.`,
+      );
+    }
+    return pids[0] ?? 0;
+  }
+
+  async function undoFailedRelaunch(entry: { profileDir?: string; wasRunning: boolean }, startError: string): Promise<never> {
+    try {
+      // With no owner left (the remote-mode start crashed) undoRelaunch still restarts a Firefox that was running.
+      await undoRelaunch(entry, await relaunchedOwnerPid(entry));
+    } catch (e) {
+      throw new RealFirefoxRestoreError(`${startError} ${e instanceof Error ? e.message : String(e)}`);
+    }
+    throw new Error(`${startError} bp quit that Firefox again${entry.wasRunning ? " and restarted it normally" : ""}.`);
+  }
+
   const tryCandidates = async (
     overrideProfileDir?: string,
   ): Promise<{ ws: WebSocket; wsUrl: string } | null> => {
@@ -1339,6 +1488,8 @@ export async function connectRealFirefox(
   };
 
   let connected = await tryCandidates();
+  // Set only when this call quit/started Firefox with the remote port, so close() can undo it.
+  let relaunched: { profileDir?: string; wasRunning: boolean } | null = null;
 
   if (!connected) {
     let allFirefoxPids: number[];
@@ -1462,6 +1613,7 @@ export async function connectRealFirefox(
       // avoiding collisions if an unrelated Firefox/Chrome already owns port 9222.
       const targetPort = options.port ?? 0;
       await startFirefoxBg(firefoxApp, targetPort, resolvedProfileDir);
+      relaunched = { profileDir: resolvedProfileDir, wasRunning: profileOwnerPids.length === 1 };
 
       const startDeadline = Date.now() + startupTimeoutMs;
       while (Date.now() < startDeadline && !connected) {
@@ -1469,7 +1621,8 @@ export async function connectRealFirefox(
         connected = await tryCandidates(resolvedProfileDir);
       }
       if (!connected) {
-        throw new Error(
+        throw await undoFailedRelaunch(
+          relaunched!,
           `Relaunched Firefox profile '${resolvedProfileDir}' with --remote-debugging-port ${targetPort}, ` +
             `but WebDriver BiDi did not become reachable on 127.0.0.1 within ${startupTimeoutMs}ms.`,
         );
@@ -1585,6 +1738,7 @@ export async function connectRealFirefox(
 
       const targetPort = options.port ?? (restoreProfileDir ? 0 : DEFAULT_BIDI_PORT);
       await startFirefoxBg(firefoxApp, targetPort, restoreProfileDir);
+      relaunched = { profileDir: restoreProfileDir, wasRunning: allFirefoxPids.length > 0 };
 
       const startDeadline = Date.now() + startupTimeoutMs;
       while (Date.now() < startDeadline && !connected) {
@@ -1592,7 +1746,8 @@ export async function connectRealFirefox(
         connected = await tryCandidates(restoreProfileDir);
       }
       if (!connected) {
-        throw new Error(
+        throw await undoFailedRelaunch(
+          relaunched!,
           `Relaunched Firefox${restoreProfileDir ? ` profile '${restoreProfileDir}'` : ""} with --remote-debugging-port ${targetPort}, ` +
             `but WebDriver BiDi did not become reachable on 127.0.0.1 within ${startupTimeoutMs}ms.`,
         );
@@ -1601,6 +1756,33 @@ export async function connectRealFirefox(
   }
 
   const { ws, wsUrl } = connected;
+  let firefoxPid = 0;
+  if (relaunched) relaunchedEndpoints.set(wsUrl, { ...relaunched, users: 0 });
+  const relaunchEntry = relaunchedEndpoints.get(wsUrl);
+  if (relaunchEntry) relaunchEntry.users++;
+  let released = false;
+  /**
+   * browserplex-7i1: never leave the user's Firefox in remote (robot) mode. When the last bp session on a
+   * Firefox that bp itself relaunched with --remote-debugging-port closes, quit it gracefully and, if it
+   * was running before, start it again normally (no port) with its session restored. Throws when that
+   * fails, so `session destroy` tells the user to quit Firefox themselves.
+   */
+  async function releaseRelaunch(): Promise<void> {
+    if (released || !relaunchEntry) return;
+    released = true;
+    if (--relaunchEntry.users > 0) return;
+    relaunchedEndpoints.delete(wsUrl);
+    try {
+      // A failed session.new leaves firefoxPid unknown: find the relaunched Firefox by its profile lock.
+      await undoRelaunch(relaunchEntry, firefoxPid || (await relaunchedOwnerPid(relaunchEntry)));
+    } catch (e) {
+      if (e instanceof RealFirefoxRestoreError) throw e;
+      throw new RealFirefoxRestoreError(
+        `bp could not restart Firefox without --remote-debugging-port (${e instanceof Error ? e.message : String(e)}). ` +
+          `Quit Firefox (Cmd+Q) and reopen it normally.`,
+      );
+    }
+  }
   let nextId = 1;
   const pending = new Map<number, PendingCommand>();
   const ownedContexts = new Set<string>();
@@ -1800,6 +1982,7 @@ export async function connectRealFirefox(
     const mozPid = Number(caps?.["moz:processID"]);
     if (Number.isInteger(mozPid) && mozPid > 0) {
       protectedRealFirefoxPids.add(mozPid);
+      firefoxPid = mozPid;
     }
 
     // Open a dedicated background tab so bp never overwrites or steals focus from the user's current tab.
@@ -1816,9 +1999,24 @@ export async function connectRealFirefox(
     } catch {
       // Ignore cleanup errors
     }
+    const restoreErr = await releaseRelaunch().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    if (restoreErr) {
+      // Firefox may still be in robot mode with no session left to destroy: say so to the caller.
+      throw new RealFirefoxRestoreError(
+        `${err instanceof Error ? err.message : String(err)}; ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+      );
+    }
     throw err;
   }
 
+  /**
+   * browserplex-7i1: never leave the user's Firefox in remote (robot) mode. When the last bp session on a
+   * Firefox that bp itself relaunched with --remote-debugging-port closes, quit it gracefully and, if it
+   * was running before, start it again normally (no port) with its session restored.
+   */
   async function callInPage<T>(
     targetCtx: string,
     functionDeclaration: string,
@@ -2031,17 +2229,7 @@ export async function connectRealFirefox(
         while (Date.now() <= deadline) {
           const found = await callInPage<{ ok: boolean; title: string; url: string; text: string }>(
             ctx,
-            `(spec) => {
-              ${IN_PAGE_ARIA_HELPERS}
-              const { element } = findByRefOrSelector(spec);
-              if (!element) return { ok: false, title: document.title, url: location.href, text: "" };
-              return {
-                ok: true,
-                title: document.title,
-                url: location.href,
-                text: (element.innerText ?? element.textContent ?? "").trim(),
-              };
-            }`,
+            IN_PAGE_ELEMENT_TEXT_FN,
             [spec],
           );
           if (found.ok) {
@@ -2056,11 +2244,7 @@ export async function connectRealFirefox(
 
       const pageInfo = await callInPage<{ title: string; url: string; text: string }>(
         ctx,
-        `() => ({
-          title: document.title,
-          url: location.href,
-          text: document.body ? (document.body.innerText || "").trim() : "",
-        })`,
+        IN_PAGE_PAGE_TEXT_FN,
       );
       if (activeContext === ctx && pageInfo.url) activeUrl = pageInfo.url;
       return pageInfo;
@@ -2076,75 +2260,7 @@ export async function connectRealFirefox(
         refs: RefMap;
       }>(
         ctx,
-        `(opts) => {
-          ${IN_PAGE_ARIA_HELPERS}
-          const root = resolveScopeRoot(opts.selector);
-          if (!root) {
-            return { title: document.title, url: location.href, tree: "(empty)", refs: {} };
-          }
-
-          let refCounter = 0;
-          const refs = {};
-          const counts = new Map();
-          const refsByKey = new Map();
-          const lines = [];
-
-          function track(role, name) {
-            const ref = "e" + (++refCounter);
-            const key = role + ":" + (name || "");
-            const nth = counts.get(key) || 0;
-            counts.set(key, nth + 1);
-            const list = refsByKey.get(key) || [];
-            list.push(ref);
-            refsByKey.set(key, list);
-            const entry = { role, nth };
-            if (name) entry.name = name;
-            if (opts.selector) entry.scopeSelector = opts.selector;
-            if (opts.interactive) entry.interactive = true;
-            if (opts.compact) entry.compact = true;
-            if (typeof opts.maxDepth === "number") entry.maxDepth = opts.maxDepth;
-            refs[ref] = entry;
-            return { ref, nth };
-          }
-
-          walkAccessibleTree(root, opts, ({ el, role, name, depth, shouldHaveRef, isParagraph }) => {
-            const indent = "  ".repeat(depth);
-            if (isParagraph) {
-              const txt = (el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ");
-              if (txt) {
-                lines.push(indent + "- paragraph: " + txt.slice(0, 300));
-              }
-              return;
-            }
-
-            let line = indent + "- " + role;
-            if (name) line += " " + JSON.stringify(name);
-            if (shouldHaveRef) {
-              const { ref, nth } = track(role, name);
-              line += " [ref=" + ref + "]";
-              if (nth > 0) line += " [nth=" + nth + "]";
-            }
-            if (role === "heading") {
-              const m = /^h([1-6])$/i.exec(el.tagName);
-              if (m) line += " [level=" + m[1] + "]";
-            }
-            lines.push(line);
-          });
-
-          // Strip nth from non-duplicate role+name entries (matches snapshot.ts)
-          for (const [, refList] of refsByKey.entries()) {
-            if (refList.length <= 1) {
-              for (const ref of refList) {
-                delete refs[ref].nth;
-              }
-            }
-          }
-
-          const tree = lines.length > 0
-            ? lines.join("\\n")
-            : (opts.interactive ? "(no interactive elements)" : "(empty)");
-          return { title: document.title, url: location.href, tree, refs };
-        }`,
+        IN_PAGE_SNAPSHOT_FN,
         [
           {
             interactive: snapshotOpts.interactive ?? false,
@@ -2393,15 +2509,7 @@ export async function connectRealFirefox(
       while (Date.now() <= deadline) {
         const matched = await callInPage<boolean>(
           ctx,
-          `(spec, desired) => {
-            ${IN_PAGE_ARIA_HELPERS}
-            const { element } = findByRefOrSelector(spec);
-            if (desired === "attached") return Boolean(element);
-            if (desired === "detached") return !element;
-            if (desired === "visible") return Boolean(element && isVisible(element));
-            if (desired === "hidden") return !element || !isVisible(element);
-            return false;
-          }`,
+          IN_PAGE_WAIT_FN,
           [spec, state],
         );
         if (matched) return;
@@ -2510,7 +2618,10 @@ export async function connectRealFirefox(
       if (closePromise) return closePromise;
       closing = true;
       closePromise = (async () => {
-        if (closed) return;
+        if (closed) {
+          await releaseRelaunch();
+          return;
+        }
         // Drain any already-dispatched browsingContext.create calls so their context IDs land in
         // ownedContexts before we snapshot and close them.
         if (pendingTabCreates.size > 0) {
@@ -2528,6 +2639,7 @@ export async function connectRealFirefox(
         } catch {
           // Ignore close error
         }
+        await releaseRelaunch();
       })();
       return closePromise;
     },

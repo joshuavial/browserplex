@@ -53,7 +53,7 @@ server.tool(
   "Create a new named browser session",
   {
     name: z.string().describe("Unique name for this browser session"),
-    type: z.enum(["chromium", "firefox", "webkit", "camoufox", "electron", "tauri", "real-firefox", "real-chrome"]).optional().describe("Browser type: camoufox (stealth Firefox, default; override with $BROWSERPLEX_BROWSER), chromium, firefox, webkit (Safari), electron, tauri (agent-backed Tauri app), real-firefox (attach to user's installed Firefox over WebDriver BiDi on 127.0.0.1), or real-chrome (attach to user's running Google Chrome over CDP on 127.0.0.1)"),
+    type: z.enum(["chromium", "firefox", "webkit", "camoufox", "electron", "tauri", "real-firefox", "real-chrome"]).optional().describe("Browser type: camoufox (stealth Firefox, default; override with $BROWSERPLEX_BROWSER), chromium, firefox, webkit (Safari), electron, tauri (agent-backed Tauri app), real-firefox (attach over WebDriver BiDi on 127.0.0.1; puts Firefox in robot mode, fallback only), or real-chrome (attach to user's running Google Chrome over CDP on 127.0.0.1). For the user's everyday Firefox without robot mode use the bp CLI's firefox-ext type: its extension connects to the bp daemon, not to this MCP server"),
     headless: z.boolean().optional().describe("Run headless. Default: true for browser types that support it (electron/tauri open real app windows; real-firefox and real-chrome attach to running browsers)"),
     headed: z.boolean().optional().describe("Open a visible browser window (opt-in; overrides the headless default for any browser type)"),
     browserArgs: z.array(z.string()).optional().describe("chromium only: raw process args, e.g. deterministic fake-media flags"),
