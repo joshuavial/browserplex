@@ -435,6 +435,16 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
         'user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);',
         'user_pref("browser.startup.homepage_override.mstone", "ignore");',
         'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);',
+        // A fresh profile otherwise sometimes opens Firefox's onboarding page (firefox.com/.../m/shape/)
+        // and about:home on the relaunch instead of restoring the session (seen on Firefox 161).
+        'user_pref("startup.homepage_welcome_url", "");',
+        'user_pref("startup.homepage_welcome_url.additional", "");',
+        'user_pref("browser.aboutwelcome.enabled", false);',
+        // The onboarding page arrives as a remotely enrolled one-time override (Nimbus/Normandy).
+        'user_pref("browser.startup.homepage_override.once", "");',
+        'user_pref("app.normandy.enabled", false);',
+        'user_pref("messaging-system.rsexperimentloader.enabled", false);',
+        'user_pref("datareporting.healthreport.uploadEnabled", false);',
       ].join("\n") + "\n",
     );
 
