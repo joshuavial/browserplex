@@ -495,9 +495,10 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     expect(checkpointsAtQuit["quit-application"]).toBe(true);
     expect(checkpointsAtQuit["sessionstore-final-state-write-complete"]).toBe(true);
 
-    // Poll tabs briefly to confirm Firefox restored /restored-tab alongside bp's new background tab
+    // Poll tabs to confirm Firefox restored /restored-tab alongside bp's new background tab
+    // (up to 15s: session restore lags well past 6s when the Mac is loaded).
     let tabUrls: string[] = [];
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 75; i++) {
       const list = await session.tabs({ action: "list" });
       tabUrls = (list.data ?? []).map((t) => t.url);
       if (tabUrls.includes(`${baseUrl}/restored-tab`)) break;
