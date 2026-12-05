@@ -3,6 +3,7 @@ import net from "node:net";
 import { promises as fs } from "node:fs";
 import { sessionManager } from "../core/sessions.js";
 import { protectedRealFirefoxPids } from "../core/real-firefox.js";
+import { attachExtensionLink, EXT_ATTACH_TOOL } from "../core/firefox-ext.js";
 import { actionDispatch } from "../core/dispatch.js";
 import { formatDuration } from "../core/actions.js";
 import {
@@ -133,7 +134,8 @@ async function handleRequest(line: string): Promise<DaemonResponse> {
     if (
       (req.tool === "session_create" || req.tool === "storage_load") &&
       req.args?.type !== "real-firefox" &&
-      req.args?.type !== "real-chrome"
+      req.args?.type !== "real-chrome" &&
+      req.args?.type !== "firefox-ext"
     ) {
       await recordChildren();
     }
@@ -185,6 +187,33 @@ function onConnection(socket: net.Socket): void {
     if (closing || socket.destroyed || !socket.writable) return;
     socket.write(safeEncode(res));
   };
+  // Set once the bp Firefox native host attaches; from then on this socket is the extension link.
+  let extLink: ReturnType<typeof attachExtensionLink> | null = null;
+  const tryAttachExtension = (line: string): boolean => {
+    if (!line.includes(EXT_ATTACH_TOOL)) return false;
+    let parsed: { id?: unknown; tool?: unknown };
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    if (parsed?.tool !== EXT_ATTACH_TOOL) return false;
+    extLink = attachExtensionLink(
+      (out) => {
+        if (!socket.destroyed && socket.writable) socket.write(out);
+      },
+      () => socket.destroy(),
+    );
+    // The link is not a client: it must not keep the daemon from idle-exiting.
+    if (counted) {
+      counted = false;
+      openConnections--;
+      evaluateIdle();
+    }
+    reply({ id: typeof parsed.id === "number" ? parsed.id : null, ok: true, text: "firefox-ext attached" });
+    log("firefox-ext native host attached");
+    return true;
+  };
 
   socket.on("data", (chunk) => {
     if (closing) return; // ignore any bytes that arrive after we've started closing
@@ -202,6 +231,11 @@ function onConnection(socket: net.Socket): void {
       return;
     }
     for (const line of lines) {
+      if (extLink) {
+        extLink.onLine(line);
+        continue;
+      }
+      if (tryAttachExtension(line)) continue;
       // Track in-flight so idle-exit can't fire while a request (incl. session_create) is mid-flight.
       inFlight++;
       handleRequest(line)
@@ -219,6 +253,10 @@ function onConnection(socket: net.Socket): void {
     /* client vanished mid-write — ignore */
   });
   socket.on("close", () => {
+    if (extLink) {
+      extLink.onClose();
+      log("firefox-ext native host detached");
+    }
     if (!counted) return; // never decrement twice for one connection
     counted = false;
     openConnections--;
@@ -299,11 +337,12 @@ async function shutdown(signal: string, server: net.Server): Promise<void> {
     reapTimer = null;
   }
   log(`received ${signal}, shutting down`);
-  // force-exit backstop so a hung browser close can't wedge the daemon
+  // force-exit backstop so a hung browser close can't wedge the daemon. 30s leaves room for a
+  // real-firefox session to quit a --relaunch'd Firefox and restart it without the remote port.
   const force = setTimeout(() => {
     log("force-exit after timeout");
     process.exit(0);
-  }, 10_000);
+  }, 30_000);
   force.unref();
   server.close();
   try {

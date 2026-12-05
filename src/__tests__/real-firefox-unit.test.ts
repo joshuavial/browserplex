@@ -478,27 +478,30 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     tempDirs.push(prof);
     await writeFile(join(prof, "sessionstore.jsonlz4"), "fake-lz4");
 
-    let alive = true;
-    const requestGracefulQuit = vi.fn(async () => {
-      alive = false;
+    const alivePids = new Set([51515]);
+    const requestGracefulQuit = vi.fn(async (pid: number) => {
+      alivePids.delete(pid);
     });
     let srv: Awaited<ReturnType<typeof startFakeBidiServer>> | undefined;
-    const startFirefoxBackground = vi.fn(async () => {
+    const startFirefoxBackground = vi.fn(async (_app: string, port: number | null) => {
+      if (port === null) return; // the normal (no remote port) restart on close
       srv = await startFakeBidiServer();
       fakeServers.push(srv);
+      alivePids.add(99991); // the fake BiDi server reports moz:processID 99991
       await writeFile(join(prof, "WebDriverBiDiServer.json"), JSON.stringify({ ws_host: "127.0.0.1", ws_port: srv.port }));
     });
+    const deps = {
+      findRunningFirefoxPids: async () => [51515, 62626], // 62626 is an unrelated profile!
+      findProfileOwnerPids: async () => [51515],
+      requestGracefulQuit,
+      isPidAlive: (pid: number) => alivePids.has(pid),
+      startFirefoxBackground,
+    };
 
     const session = await connectRealFirefox(
       { sessionName: "x-relaunch", profileDir: prof, relaunch: true, startupTimeoutMs: 5000 },
       undefined,
-      {
-        findRunningFirefoxPids: async () => [51515, 62626], // 62626 is an unrelated profile!
-        findProfileOwnerPids: async () => [51515],
-        requestGracefulQuit,
-        isPidAlive: () => alive,
-        startFirefoxBackground,
-      },
+      deps,
     );
 
     // Only the target profile's owner (51515) was quit; unrelated 62626 was untouched!
@@ -510,7 +513,19 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     expect(startFirefoxBackground).toHaveBeenCalledTimes(1);
     expect(session.sessionId).toBe("fake-bidi-session-1");
     expect(protectedRealFirefoxPids.has(99991)).toBe(true);
+
+    // A second session attached to the relaunched Firefox keeps it in remote mode while it lives.
+    const second = await connectRealFirefox({ sessionName: "x-second", wsUrl: session.wsUrl }, undefined, deps);
     await session.close();
+    expect(requestGracefulQuit).toHaveBeenCalledTimes(1);
+
+    // browserplex-7i1: the last session out quits the remote-mode Firefox and restarts it normally.
+    await second.close();
+    expect(requestGracefulQuit).toHaveBeenCalledTimes(2);
+    expect(requestGracefulQuit).toHaveBeenLastCalledWith(99991);
+    expect(startFirefoxBackground).toHaveBeenCalledTimes(2);
+    expect(startFirefoxBackground).toHaveBeenLastCalledWith(expect.any(String), null, prof);
+    expect((await readFile(join(prof, "prefs.js"), "utf8")).match(/resume_session_once/g)).toHaveLength(2);
   });
 
   it("never quits unrelated running profiles whose owner is known on --firefox-profile --relaunch and refuses ambiguous default --relaunch", async () => {
@@ -973,7 +988,8 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     const requestGracefulQuit = vi.fn(async () => {
       alive = false;
     });
-    const startFirefoxBackground = vi.fn(async (_app: string, port: number, launchedProf?: string) => {
+    const startFirefoxBackground = vi.fn(async (_app: string, port: number | null, launchedProf?: string) => {
+      if (port === null) return; // normal restart when the session closes (browserplex-7i1)
       expect(port).toBe(0);
       expect(launchedProf).toBe(profB);
       srvA = await startFakeBidiServer({ initialTabs: [{ context: "wrong-a", url: "https://wrong.example/" }] });
@@ -1305,7 +1321,7 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
       /browser_downloads is not supported for real-firefox sessions/,
     );
     await expect(actions.browserClick({ session: "rf", selector: "#btn", frame: "iframe#x" })).rejects.toThrow(
-      /iframe --frame scoping is not supported for real-firefox sessions/,
+      /iframe --frame scoping is not supported for real-firefox/,
     );
 
     await actions.sessionDestroy({ name: "rf" });

@@ -22,6 +22,7 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwaway headless profile)", () => {
   let profileDir = "";
   let relaunchProfileDir = "";
+  let normalRestartProfile: string | undefined;
   let outDir = "";
   let firefoxProc: ChildProcess | undefined;
   let extraProcs: ChildProcess[] = [];
@@ -472,6 +473,12 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
       undefined,
       {
         startFirefoxBackground: async (app, port, prof) => {
+          if (port === null) {
+            // browserplex-7i1: the normal restart when the session closes.
+            normalRestartProfile = prof;
+            await defaultStartFirefoxBackground(app, null, prof, ["-headless"]);
+            return;
+          }
           expect(port).toBe(0);
           expect(prof).toBe(relaunchProfileDir);
           checkpointsAtQuit = JSON.parse(
@@ -498,6 +505,23 @@ describe.skipIf(!RUN_LIVE)("real-firefox live WebDriver BiDi integration (throwa
     }
     expect(tabUrls).toContain(`${baseUrl}/restored-tab`);
 
+    // browserplex-7i1: closing the last session quits the remote-mode Firefox and starts it again
+    // without --remote-debugging-port.
+    const remotePid = (await defaultFindProfileOwnerPids(relaunchProfileDir))[0];
     await session.close();
+    expect(normalRestartProfile).toBe(relaunchProfileDir);
+    let restartedPids: number[] = [];
+    for (let i = 0; i < 100 && (restartedPids.length === 0 || restartedPids.includes(remotePid)); i++) {
+      await sleep(200);
+      restartedPids = await defaultFindProfileOwnerPids(relaunchProfileDir).catch(() => []);
+    }
+    expect(restartedPids.length).toBe(1);
+    expect(restartedPids[0]).not.toBe(remotePid);
+    await sleep(3_000); // let startup finish: a remote agent would have bound its port by now
+    expect(existsSync(join(relaunchProfileDir, "WebDriverBiDiServer.json"))).toBe(false);
+    const listening = await new Promise<string>((res) =>
+      execFile("/usr/sbin/lsof", ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", String(restartedPids[0])], (_e, so) => res(String(so))),
+    );
+    expect(listening.trim()).toBe("");
   }, 180_000);
 });
