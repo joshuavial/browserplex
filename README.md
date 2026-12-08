@@ -188,7 +188,7 @@ See [`docs/tauri.md`](docs/tauri.md) for the full command set and caveats. In br
 
 `bp session create <name> -b firefox-ext` drives your normal Firefox through the bp WebExtension and a
 native-messaging host. Firefox runs without `--remote-debugging-port`, so `navigator.webdriver` stays
-`false` and sites behind Cloudflare see an ordinary browser. Install once with
+`false`. Sites can still challenge normal Firefox; use the [observation-based acceptance procedure](docs/firefox-ext-acceptance.md). Install once with
 `bp firefox-ext install-host` plus the signed add-on, then turn control on with the bp toolbar button
 (off by default). bp opens and drives only its own background tabs. CLI only: the MCP server does not offer this type. See
 [`docs/firefox-ext.md`](docs/firefox-ext.md) for setup, supported commands and differences.

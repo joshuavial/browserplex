@@ -1,0 +1,8 @@
+{
+  "name": "browserplex-firefox-signing-tool",
+  "private": true,
+  "description": "Optional local signing tool; install without AMO credentials",
+  "dependencies": {
+    "web-ext": "8.10.0"
+  }
+}
