@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixtureDir = path.join(__dirname, 'fixtures', 'electron-app');
 
-// _electron.launch opens a REAL window (not headless). Run only where Electron is
+// The fixture creates a hidden BrowserWindow. Run only where Electron is
 // installed AND a display is available (macOS/Windows always; Linux needs xvfb -> DISPLAY).
 function canRunElectron(): boolean {
   try {

@@ -107,3 +107,34 @@ It never invokes web-ext or AMO. It checks credential-free argv, suppressed host
 credential-free remaining files, scratch cleanup, source provenance, failure/signal handling,
 missing credentials/artifacts, dirty/untracked source and wrong tool versions. All fixtures are
 removed afterwards. See the header in `scripts/sign-firefox.node-tests.mjs` for effects and cleanup.
+
+## Dummy-only dependency QA and full local gate
+
+After installing the pinned local tool without AMO credentials, `npm run test:signing:dependency`
+exercises the unchanged production wrapper and the actual installed `web-ext@8.10.0` CLI. It creates
+synthetic extension source in private temporary committed Git fixtures. A test-only child-launch
+interceptor adds web-ext's supported `--amo-base-url` pointing to an owned `127.0.0.1` mock and a
+Node preload that refuses other sockets before connect/DNS. No production endpoint override or
+credential mechanism is added. The signer still receives credentials through its real environment
+parser. The mock verifies JWT HMAC/issuer and the packaged committed source, then exercises upload,
+validation, submission, approval and artifact-download mechanics. A second case returns an error
+body containing dummy signing values to check real dependency failure-output suppression.
+
+The argv auditor checks child launches in memory. A separate observer inventories only numeric
+PID/PPID relationships, then reads command strings only for the test bridge's live subtree. It
+prints counts and leak booleans, never argv/environment/ps dumps or credential values. Sampling
+alone cannot prove every short-lived process was observed; launch auditing covers the wrapper's
+short-lived git/tar children, while the mock delays responses so `ps` observes the real signer.
+Fixtures, audit files, mock downloads and servers are removed afterwards. The downloaded XPI is
+explicitly a **mock without a valid AMO signature**. These results do not prove actual signing,
+production AMO access, installation, site acceptance or authentication-refusal-as-success.
+
+`npm run test:qa` runs the actual build, full default `npm test`, synthetic signing tests and this
+dependency QA. It builds only this worktree's ignored dist and runs with a private temporary HOME,
+BROWSERPLEX_DIR and TMPDIR, a small explicit environment, existing browser binaries and no operator
+credential variables. Default test browsers are headless; the Electron fixture is hidden with
+throwaway user/session data and prohibited macOS activation. Temporary state self-cleans; dist is
+retained in this worktree only. Commands stop on failure and have a 14-minute ceiling. Opt-in real
+Firefox/Chrome/extension live tests retain their normal default skips; the extension live test
+would install host manifests and is outside this preparation's authority. No hosted CI workflow
+or docs-impact checker exists in this repository.

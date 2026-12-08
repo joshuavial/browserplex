@@ -26,7 +26,9 @@
     "prepublishOnly": "npm run build && npm test",
     "build:firefox-ext": "rm -f dist/browserplex-firefox.xpi && mkdir -p dist && cd firefox-ext && zip -qr -X ../dist/browserplex-firefox.xpi manifest.json background.js",
     "sign:firefox": "node scripts/sign-firefox.mjs",
-    "test:signing": "node --test scripts/sign-firefox.node-tests.mjs"
+    "test:signing": "node --test scripts/sign-firefox.node-tests.mjs",
+    "test:signing:dependency": "node scripts/qa-firefox-signing.mjs",
+    "test:qa": "node scripts/qa-repository.mjs"
   },
   "keywords": [
     "mcp",
