@@ -1,9 +1,9 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as actions from "../core/actions.js";
 import { parseDevToolsActivePort } from "../core/real-chrome.js";
@@ -14,6 +14,79 @@ const CHROME_BIN =
   process.env.CHROME_BIN ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+// Inspected Info.plist only: Chrome 158.0.8127.108, bundle 8127.108,
+// SCM 5ff9b21a37fbc784561076fb23670ae4694bb605-refs/branch-heads/8127@{#2964}.
+// components/os_crypt/sync is absent at that revision.
+// --use-mock-keychain is read by async KeychainKeyProvider::GetKeyTask, which
+// builds a local FakeKeychainV2 for KeychainPassword. It does not replace
+// KeychainV2::GetInstance() for other callers. GetPassword uses
+// FindGenericPassword, then AddGenericPassword only on errSecItemNotFound.
+// Those two FakeKeychainV2 methods stay in memory and do not call SecItem.
+// FakeKeychainV2::KeyCreateRandomKey still calls SecKeyCreateRandomKey after
+// forcing kSecAttrIsPermanent false and removing token, access-group,
+// access-control, and authentication-context attributes. GetKeyTask does not
+// call KeyCreateRandomKey. The switch is not evidence for other startup paths.
+const MOCK_KEYCHAIN_SWITCH = "--use-mock-keychain";
+const INSPECTED_CHROME_BUILD = {
+  CFBundleShortVersionString: "158.0.8127.108",
+  CFBundleVersion: "8127.108",
+  KSVersion: "158.0.8127.108",
+  SCMRevision: "5ff9b21a37fbc784561076fb23670ae4694bb605-refs/branch-heads/8127@{#2964}",
+} as const;
+
+function readPlistKey(plistPath: string, key: string): string {
+  try {
+    return execFileSync("/usr/bin/plutil", ["-extract", key, "raw", plistPath], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+    }).trim();
+  } catch {
+    throw new Error(`Chrome fixture refuses to start: cannot read ${key} from the app Info.plist`);
+  }
+}
+
+function assertInspectedChromeBuild(chromeBin: string): void {
+  const plistPath = resolve(dirname(chromeBin), "../Info.plist");
+  const mismatches: string[] = [];
+  for (const key of Object.keys(INSPECTED_CHROME_BUILD) as Array<keyof typeof INSPECTED_CHROME_BUILD>) {
+    const actual = readPlistKey(plistPath, key);
+    if (actual !== INSPECTED_CHROME_BUILD[key]) mismatches.push(`${key}=${actual}`);
+  }
+  if (mismatches.length > 0) {
+    throw new Error(
+      `Chrome fixture refuses to start: installed build does not match the inspected 158.0.8127.108 pin (${mismatches.join(", ")})`,
+    );
+  }
+}
+
+function distCliIsCurrent(cliEntry: string): boolean {
+  if (!existsSync(cliEntry)) return false;
+  const built = statSync(cliEntry).mtimeMs;
+  for (const rel of ["src/cli/commands.ts", "src/cli/index.ts", "src/core/sessions.ts", "src/core/real-chrome.ts"]) {
+    if (statSync(rel).mtimeMs > built) return false;
+  }
+  return true;
+}
+
+function ownedChromeEnv(home: string, temp: string, browserplexDir: string): NodeJS.ProcessEnv {
+  return {
+    PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+    HOME: home,
+    TMPDIR: temp,
+    BROWSERPLEX_DIR: browserplexDir,
+    LANG: "en_US.UTF-8",
+    LC_ALL: "en_US.UTF-8",
+  };
+}
+
+function ownedNodeEnv(home: string, temp: string, browserplexDir: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return {
+    ...ownedChromeEnv(home, temp, browserplexDir),
+    PATH: `${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`,
+    ...extra,
+  };
+}
 
 async function queryChromeTargets(wsUrl: string): Promise<Array<{ targetId: string; type: string; url: string }>> {
   const ws = new WebSocket(wsUrl);
@@ -41,6 +114,10 @@ async function queryChromeTargets(wsUrl: string): Promise<Array<{ targetId: stri
 }
 
 describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless user-data-dir)", () => {
+  let privateRoot = "";
+  let privateHome = "";
+  let privateTmp = "";
+  let browserplexDir = "";
   let userDataDir = "";
   let userDownloadsDir = "";
   let outDir = "";
@@ -55,9 +132,19 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
 
   beforeAll(async () => {
     await access(CHROME_BIN);
-    userDataDir = await mkdtemp(join(tmpdir(), "bp-real-chrome-throwaway-"));
-    userDownloadsDir = await mkdtemp(join(tmpdir(), "bp-real-chrome-user-dl-"));
-    outDir = await mkdtemp(join(tmpdir(), "bp-real-chrome-shots-"));
+    assertInspectedChromeBuild(CHROME_BIN);
+    privateRoot = await mkdtemp(join(tmpdir(), "bp-rc-"));
+    privateHome = join(privateRoot, "home");
+    privateTmp = join(privateRoot, "tmp");
+    browserplexDir = join(privateRoot, "browserplex");
+    userDataDir = join(privateRoot, "profile");
+    userDownloadsDir = join(privateRoot, "downloads");
+    outDir = join(privateRoot, "shots");
+    await mkdir(privateHome, { recursive: true });
+    await mkdir(privateTmp, { recursive: true });
+    await mkdir(browserplexDir, { recursive: true });
+    await mkdir(userDownloadsDir, { recursive: true });
+    await mkdir(outDir, { recursive: true });
 
     // Seed throwaway Chrome profile's native download directory so we can prove attaching bp
     // does NOT hijack user downloads into Playwright's temporary artifactsDir.
@@ -150,6 +237,9 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
       <a id="blank-link" href="/second" target="_blank">Open Target Blank</a>
       <form id="report" target="_blank" action="/second" method="get"></form>
       <button id="report-btn" type="button" onclick="document.getElementById('report').submit()">Report</button>
+      <form id="mutate-target" action="/second" method="get" onsubmit="this.target='_blank'">
+        <button id="mutate-submit" type="submit">Mutate Target</button>
+      </form>
       <iframe name="pay" id="pay-frame" style="width:200px;height:40px;"></iframe>
       <form id="pay-form" target="pay" action="/embed-frame" method="get"><button id="pay-submit">Pay</button></form>
       <script>
@@ -160,7 +250,8 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
       <script>
         document.getElementById("shadow-host").attachShadow({ mode: "open" }).innerHTML =
           '<form target="_blank" action="/second" method="get"><button id="shadow-submit">Shadow Report</button></form>' +
-          '<form target="_blank" action="/second" method="get"><input id="shadow-q" name="q"></form>';
+          '<form target="_blank" action="/second" method="get"><input id="shadow-q" name="q"></form>' +
+          '<form id="shadow-mutate" action="/second" method="get" onsubmit="this.target=\\'_blank\\'"><button id="shadow-mutate-submit" type="submit">Shadow Mutate</button></form>';
       </script>
       <div style="margin-top:1800px;" id="bottom-marker">Bottom of feed</div>
     </main>
@@ -173,22 +264,35 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     const srvPort = (server.address() as { port: number }).port;
     baseUrl = `http://127.0.0.1:${srvPort}`;
 
-    // Launch throwaway Chrome ONLY with --user-data-dir <tmpdir> --remote-debugging-port 0 --headless=new
-    // plus --force-dark-mode so /user-tab starts in dark mode and we prove bp never flips it to light!
-    chromeProc = spawn(
-      CHROME_BIN,
-      [
-        `--user-data-dir=${userDataDir}`,
-        "--remote-debugging-port=0",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--force-dark-mode",
-        "--enable-features=WebContentsForceDark",
-        "--headless=new",
-        `${baseUrl}/user-tab?oauth_token=secret_user_tok#private`,
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
+    // A throwaway profile and headless mode do not select the mock keychain.
+    // Chrome 158's async password path reads --use-mock-keychain at process start.
+    const chromeArgs = [
+      MOCK_KEYCHAIN_SWITCH,
+      `--user-data-dir=${userDataDir}`,
+      "--remote-debugging-port=0",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--force-dark-mode",
+      "--enable-features=WebContentsForceDark",
+      "--headless=new",
+      `${baseUrl}/user-tab?oauth_token=secret_user_tok#private`,
+    ];
+    const chromeEnv = ownedChromeEnv(privateHome, privateTmp, browserplexDir);
+    const chromeEnvKeys = Object.keys(chromeEnv).sort().join(",");
+    if (
+      chromeArgs[0] !== MOCK_KEYCHAIN_SWITCH ||
+      chromeEnv.PATH !== "/usr/bin:/bin:/usr/sbin:/sbin" ||
+      chromeEnv.HOME !== privateHome ||
+      chromeEnv.TMPDIR !== privateTmp ||
+      chromeEnv.BROWSERPLEX_DIR !== browserplexDir ||
+      chromeEnvKeys !== "BROWSERPLEX_DIR,HOME,LANG,LC_ALL,PATH,TMPDIR"
+    ) {
+      throw new Error("Chrome fixture refuses to start without the mock keychain switch and private allowlist");
+    }
+    chromeProc = spawn(CHROME_BIN, chromeArgs, {
+      env: chromeEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
 
     for (let i = 0; i < 300; i++) {
       try {
@@ -212,6 +316,53 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     expect(latestUserTabState).toEqual({ isDark: true, darkFlips: 0 });
   }, 90_000);
 
+  it("keeps an onsubmit handler that sets the form target to _blank inside the owned tab", async () => {
+    const created = await actions.sessionCreate({
+      name: "mutate-chrome",
+      type: "real-chrome",
+      chromeUserDataDir: userDataDir,
+    });
+    expect(created.text).toContain(cdpWsUrl);
+    try {
+      const feedUrl = `${baseUrl}/?feed_token=mutate_tok`;
+      await actions.browserNavigate({ session: "mutate-chrome", url: feedUrl });
+      await actions.browserClick({ session: "mutate-chrome", selector: "#mutate-submit" });
+
+      let title = "";
+      let pageCount = 0;
+      for (let i = 0; i < 30; i++) {
+        title = String(
+          (await actions.browserEvaluate({ session: "mutate-chrome", script: "document.title" })).data ?? "",
+        );
+        pageCount = (await queryChromeTargets(cdpWsUrl)).filter((t) => t.type === "page").length;
+        if (title === "Second Chrome Tab" && pageCount === 2) break;
+        await sleep(100);
+      }
+
+      // The handler runs after the capture-phase guard. Submission must still land in this
+      // tab, and Chrome must not gain a third page target (user tab + one owned tab).
+      expect(pageCount).toBe(2);
+      expect(title).toBe("Second Chrome Tab");
+
+      await actions.browserNavigate({ session: "mutate-chrome", url: feedUrl });
+      await actions.browserClick({ session: "mutate-chrome", selector: "#shadow-mutate-submit" });
+      title = "";
+      pageCount = 0;
+      for (let i = 0; i < 30; i++) {
+        title = String(
+          (await actions.browserEvaluate({ session: "mutate-chrome", script: "document.title" })).data ?? "",
+        );
+        pageCount = (await queryChromeTargets(cdpWsUrl)).filter((t) => t.type === "page").length;
+        if (title === "Second Chrome Tab" && pageCount === 2) break;
+        await sleep(100);
+      }
+      expect(pageCount).toBe(2);
+      expect(title).toBe("Second Chrome Tab");
+    } finally {
+      await actions.sessionDestroy({ name: "mutate-chrome" }).catch(() => {});
+    }
+  }, 60_000);
+
   afterAll(async () => {
     await sessionManager.destroyAll().catch(() => {});
     if (chromeProc && chromeProc.exitCode === null) {
@@ -222,9 +373,7 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
     if (server) {
       await new Promise<void>((r) => server!.close(() => r()));
     }
-    if (userDataDir) await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
-    if (userDownloadsDir) await rm(userDownloadsDir, { recursive: true, force: true }).catch(() => {});
-    if (outDir) await rm(outDir, { recursive: true, force: true }).catch(() => {});
+    if (privateRoot) await rm(privateRoot, { recursive: true, force: true }).catch(() => {});
   });
 
   it("attaches via DevToolsActivePort, preserves user-tab dark mode & native downloads, blocks foreground popups, drives Page-based commands, and leaves user tabs intact on destroy", async () => {
@@ -439,15 +588,36 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
 
   it("attaches via explicit --remote-debugging-port and runs bp CLI against an isolated BROWSERPLEX_DIR daemon", async () => {
     const cliEntry = resolve("dist/cli/index.js");
-    if (!existsSync(cliEntry)) {
-      execFileSync(process.execPath, [resolve("node_modules/typescript/bin/tsc")], { stdio: "inherit" });
+    if (!distCliIsCurrent(cliEntry)) {
+      const tscEnv = ownedNodeEnv(privateHome, privateTmp, browserplexDir);
+      if (
+        tscEnv.HOME !== privateHome ||
+        tscEnv.TMPDIR !== privateTmp ||
+        tscEnv.BROWSERPLEX_DIR !== browserplexDir ||
+        Object.keys(tscEnv).sort().join(",") !== "BROWSERPLEX_DIR,HOME,LANG,LC_ALL,PATH,TMPDIR"
+      ) {
+        throw new Error("tsc fixture refuses to start outside the private allowlist");
+      }
+      execFileSync(process.execPath, [resolve("node_modules/typescript/bin/tsc")], {
+        stdio: "inherit",
+        env: tscEnv,
+      });
     }
-    const daemonDir = await mkdtemp(join(tmpdir(), "bp-real-chrome-cli-"));
-    const cliEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      BROWSERPLEX_DIR: daemonDir,
-      BROWSERPLEX_IDLE_MS: "0",
-    };
+    // macOS unix socket paths must fit in sockaddr_un (104 bytes, including NUL).
+    const daemonDir = await mkdtemp(join(privateRoot, "c-"));
+    const daemonSock = join(daemonDir, "daemon.sock");
+    const cliEnv = ownedNodeEnv(privateHome, privateTmp, daemonDir, { BROWSERPLEX_IDLE_MS: "0" });
+    if (
+      cliEnv.HOME !== privateHome ||
+      cliEnv.TMPDIR !== privateTmp ||
+      cliEnv.BROWSERPLEX_DIR !== daemonDir ||
+      !daemonDir.startsWith(privateRoot) ||
+      daemonDir.startsWith(privateHome) ||
+      Buffer.byteLength(daemonSock) > 103 ||
+      Object.keys(cliEnv).sort().join(",") !== "BROWSERPLEX_DIR,BROWSERPLEX_IDLE_MS,HOME,LANG,LC_ALL,PATH,TMPDIR"
+    ) {
+      throw new Error("CLI fixture refuses to start outside the private allowlist");
+    }
     const runBp = (args: string[]) =>
       new Promise<{ code: number; out: string; err: string }>((res) => {
         execFile(
@@ -472,8 +642,10 @@ describe.skipIf(!RUN_LIVE)("real-chrome live CDP integration (throwaway headless
         "real-chrome",
         "--remote-debugging-port",
         String(cdpPort),
+        "--chrome-user-data-dir",
+        userDataDir,
       ]);
-      expect(created.code).toBe(0);
+      expect(created.code, created.err || created.out).toBe(0);
       expect(created.out).toContain(`ws://127.0.0.1:${cdpPort}/devtools/browser/`);
 
       const nav = await runBp(["navigate", `${baseUrl}/`, "-s", "cli-chrome"]);
