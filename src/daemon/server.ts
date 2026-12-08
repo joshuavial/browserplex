@@ -279,7 +279,7 @@ const LEDGER = ledgerPath(BASE_DIR);
 let reaping = false;
 let reapTimer: ReturnType<typeof setInterval> | null = null;
 
-/** Firefox and Safari pids bp must not ledger. A ledger kill walks descendants. */
+/** Firefox, Safari, and remote-edge forward pids bp must not ledger. A ledger kill walks descendants. */
 function protectedExternalBrowserPids(): Set<number> {
   return new Set([...protectedRealFirefoxPids, ...protectedRealSafariPids, ...protectedRemoteEdgePids]);
 }
