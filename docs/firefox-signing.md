@@ -8,7 +8,10 @@ signed installation and acceptance have actually been observed.
 
 `npm run sign:firefox` runs `scripts/sign-firefox.mjs`. It accepts no CLI options. Supply either
 `AMO_JWT_ISSUER` / `AMO_JWT_SECRET` or web-ext's `WEB_EXT_API_KEY` / `WEB_EXT_API_SECRET` through an
-already-authorized environment provider. AMO names take precedence. Do not type literal values into
+already-authorized environment provider. AMO names take precedence. Direct execution also works through
+symlinked file/directory paths (including macOS path aliases): the wrapper compares canonical
+filesystem paths before invoking its main function. Missing credentials still produce the fixed
+failure and exit status 1; importing the module does not invoke signing. Do not type literal values into
 shell commands, shell history, config files, `.env`, review packets or logs. Do not enable shell
 tracing, Node diagnostics, environment dumps or process-environment inspection around credentials.
 Environment handoff protects argv and ordinary logs; it is not protection against a privileged
@@ -106,7 +109,10 @@ Reviewed 2026-12-08:
 It never invokes web-ext or AMO. It checks credential-free argv, suppressed hostile diagnostics,
 credential-free remaining files, scratch cleanup, source provenance, failure/signal handling,
 missing credentials/artifacts, dirty/untracked source and wrong tool versions. All fixtures are
-removed afterwards. See the header in `scripts/sign-firefox.node-tests.mjs` for effects and cleanup.
+removed afterwards. Actual-Node subprocess regressions also check normal and symlink/alias CLI
+entry, preserved-symlink mode, option rejection and import-only behavior with no credential values.
+These repository tests are separate from any operator-specific isolated launcher package or its
+15-test evidence; that package is not shipped or exercised here. See the header in `scripts/sign-firefox.node-tests.mjs` for effects and cleanup.
 
 ## Dummy-only dependency QA and full local gate
 

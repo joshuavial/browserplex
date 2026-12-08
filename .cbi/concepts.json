@@ -232,7 +232,7 @@
         {
           "id": "signing-tests",
           "name": "Offline signing verification",
-          "summary": "Verifies signing with fake signers and the pinned web-ext dependency against a loopback mock, with no real AMO signing or Firefox acceptance. Includes the private-runtime full gate and a Darwin mock-only Electron 42.3.0 probe: a read-only metadata observer samples through shutdown, the renderer is timer-polled with a loaded-Mac startup allowance, and encryption checks are synthetic.",
+          "summary": "Verifies signing with fake signers and the pinned web-ext dependency against a loopback mock, with no real AMO signing or Firefox acceptance. Includes the private-runtime full gate and a Darwin mock-only Electron 42.3.0 probe: a read-only metadata observer samples through shutdown, the renderer is timer-polled with a loaded-Mac startup allowance, and encryption checks are synthetic. Six actual-Node cases cover a normal path, file and directory aliases, preserve-symlinks-main, option rejection, and module import with a nonexistent argv.",
           "role": "core",
           "files": [
             "scripts/sign-firefox.node-tests.mjs",
@@ -256,7 +256,7 @@
         {
           "id": "signing",
           "name": "Optional Firefox signing",
-          "summary": "Pins local web-ext and wraps signing of a clean committed extension snapshot with isolated scratch space and suppressed diagnostics.",
+          "summary": "Pins local web-ext and wraps signing of a clean committed extension snapshot with isolated scratch space and suppressed diagnostics. Direct execution is main only when realpathSync(argv[1]) matches the canonical file URL path; an unresolved import argv is not main.",
           "role": "app",
           "files": [
             "scripts/sign-firefox.mjs",
