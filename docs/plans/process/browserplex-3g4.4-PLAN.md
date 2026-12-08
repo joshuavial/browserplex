@@ -90,10 +90,12 @@ Pure existing helper checks are listed in the final results below.
 
 ## Remaining integration and acceptance
 
-Shared wiring stays reserved for Windows3g4.3 and must be done after its merge:
-remote kind/options in shared types/session/actions/CLI/MCP, daemon forward PID
-exclusion using the agreed shared transport ownership mechanism, and user-facing
-shared docs. Do not use this Phase A library directly as a local daemon session.
+Windows 3g4.3 has merged. This integration wires `remote-firefox` through shared
+types, sessions, actions, CLI, MCP, and the daemon. The owned forward pid is
+added to the existing `protectedRemoteLoopbackPids` set. The remote
+`moz:processID` is not. `browser_file_upload` refuses `remote-firefox` before
+the local Firefox upload body. Do not use the Phase A library as a local
+Firefox session.
 
 The next validation step is the existing fake-forward test group in an authorized
 loopback-capable environment, followed by a focused independent review and full
@@ -119,7 +121,27 @@ The intended local commit contains only the five owned files listed above, with
 subject `add an attach-only remote Firefox BiDi adapter`; its exact hash is
 reported in the handback if the native Git metadata write is permitted.
 
-## Native Git metadata constraint: no local commit created
+## Parent verification after the native Git refusal
+
+The section below is the original constraint. It is not the current result.
+A later parent-only check, after the child sandbox refused `listen` on
+`127.0.0.1` with EPERM, created commit
+`35f7b59d3dc1029908940911da2be31e30ec3936` on parent
+`b109d23c1d32712c96806806d62462e9b484465d`. That commit contains only the five
+Phase A files. Both `remote-firefox` and `real-firefox-unit` passed, 60 tests,
+exit 0. Log:
+`/Users/jv/projects/jv/scratch/bp-resume-20261208/remote-firefox-phasea-complete-tests.log`.
+Result:
+`/Users/jv/projects/jv/scratch/bp-resume-20261208/remote-firefox-phasea-validation-result.json`.
+The commit was unpublished. Phase A has not had its own independent review.
+The integration review has to cover that behavior as well as the session wiring.
+The child sandbox was not weakened.
+
+This Windows branch fast-forwarded to `fd441596c91f7324fa68f800475cb0233ad6a7e4`
+and cherry-picked that commit. Shared session, CLI, MCP, and daemon wiring is
+the integration work on top of it.
+
+## Native Git metadata constraint: no local commit created in the child sandbox
 
 Explicit owned-path staging was attempted after the checks, exit **128**:
 

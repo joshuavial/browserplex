@@ -223,6 +223,32 @@ describe('parseCommand: headless/headed flags (gh #1)', () => {
       localPort: 9333,
     });
   });
+
+  it('parses remote-firefox transport options on session create', () => {
+    const create = parseCommand([
+      'session',
+      'create',
+      'ff',
+      '--browser',
+      'remote-firefox',
+      '--ssh-path',
+      '/tmp/fake-ssh',
+      '--transport-host',
+      'ff-host',
+      '--remote-port',
+      '9222',
+      '--local-port',
+      '9333',
+    ]);
+    expect(create.args).toMatchObject({
+      name: 'ff',
+      type: 'remote-firefox',
+      sshPath: '/tmp/fake-ssh',
+      transportHost: 'ff-host',
+      remotePort: 9222,
+      localPort: 9333,
+    });
+  });
 });
 
 describe('parseCommand: default browser', () => {

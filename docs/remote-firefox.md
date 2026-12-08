@@ -1,9 +1,22 @@
-# Remote Firefox: Phase A explicit adapter
+# Remote Firefox
 
-`connectRemoteFirefox` in `src/core/remote-firefox.ts` attaches to Firefox whose
-WebDriver BiDi endpoint is already enabled on the remote machine. This is a
-library API only. CLI, MCP, session/action unions and daemon integration are
-not included in Phase A.
+`remote-firefox` is a session type. It is not `real-firefox`. It starts the
+owned loopback forward and attaches to `ws://127.0.0.1:<localPort>/session`.
+It does not discover a local Firefox, read a profile, or launch a browser.
+A remote `moz:processID` is not a local protected pid. Only the forward child
+this session started is protected. `browser_file_upload` fails as unsupported
+until a remote file transport exists. A mock test is not Windows acceptance.
+
+```text
+bp session create ff --browser remote-firefox \
+  --ssh-path /absolute/path/to/explicitly-selected-ssh \
+  --transport-host explicit-host \
+  --remote-port 9222 \
+  --local-port 9333
+```
+
+`connectRemoteFirefox` in `src/core/remote-firefox.ts` is the library entry
+the session uses.
 
 ```ts
 import { connectRemoteFirefox } from "./src/core/remote-firefox.js";

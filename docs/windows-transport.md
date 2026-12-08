@@ -54,12 +54,24 @@ bp session create chrome --browser remote-chrome \
 
 The four transport flags are required. A string `Browser` field from `/json/version` is reported as a label. A missing or unsafe label is ignored. The label is not proof of a Windows install. Destroy closes the targets this session opened, then the forward it started. It does not send `Browser.close`.
 
-Firefox on the NUC is not wired here (`browserplex-3g4.4`). A passing mock is not Windows acceptance.
+## Remote Firefox session
+
+`remote-firefox` uses the same owned forward and attaches to `ws://127.0.0.1:<localPort>/session`. It is not `real-firefox`. It does not discover a local Firefox, read a profile, or launch a browser. A remote `moz:processID` is not added to the local protected pid set. Only the forward child this session started is protected. File upload fails as unsupported until a remote file transport exists.
+
+```text
+bp session create ff --browser remote-firefox \
+  --ssh-path /path/to/ssh \
+  --transport-host ff-host \
+  --remote-port 9222 \
+  --local-port 9333
+```
+
+A passing mock is not Windows acceptance.
 
 ## What this does not do
 
 `validateLoopbackWsUrl` in `src/core/real-firefox.ts` remains the Firefox rule for `ws://127.0.0.1:<port>/session`.
 
-Tests in `src/__tests__/remote-transport.test.ts`, `src/__tests__/remote-edge.test.ts`, and `src/__tests__/remote-chrome.test.ts` run a temporary fake executable and a synthetic `127.0.0.1` listener. They do not run `/usr/bin/ssh` or contact a host. A passing test does not mean the Windows tunnel works.
+Tests in `src/__tests__/remote-transport.test.ts`, `src/__tests__/remote-edge.test.ts`, `src/__tests__/remote-chrome.test.ts`, and `src/__tests__/remote-firefox.test.ts` run a temporary fake executable and a synthetic `127.0.0.1` listener. They do not run `/usr/bin/ssh` or contact a host. A passing test does not mean the Windows tunnel works.
 
 The NUC's Ubuntu WSL distro is the production NAS. Nothing in this module authorizes an SSH, WSL, or browser command against it.

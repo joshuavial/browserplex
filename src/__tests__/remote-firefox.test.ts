@@ -4,8 +4,13 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parseCommand } from "../cli/commands.js";
+import { browserFileUpload, sessionCreate } from "../core/actions.js";
 import { connectAttachedFirefox, connectRealFirefox, protectedRealFirefoxPids, type RealFirefoxSession } from "../core/real-firefox.js";
+import { protectedRemoteEdgePids } from "../core/remote-edge.js";
 import { connectRemoteFirefox, type RemoteFirefoxSession } from "../core/remote-firefox.js";
+import { sessionManager } from "../core/sessions.js";
+import type { BrowserType } from "../core/types.js";
 
 vi.mock("node:child_process", async (original) => {
   const actual = await original<typeof import("node:child_process")>();
@@ -96,6 +101,15 @@ afterEach(async () => {
   vi.clearAllMocks();
   protectedRealFirefoxPids.delete(987654);
 });
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const endpoint = "ws://127.0.0.1:9333/session";
 async function attach(signal?: AbortSignal, startupTimeoutMs = 500) {
@@ -386,6 +400,101 @@ describe("owned fake forward + injected BiDi wrapper", () => {
     await expect(connectRemoteFirefox(f.options)).rejects.toThrow(/exited/);
     expect(SyntheticSocket.endpoints).toEqual([]);
   });
+  it("rejects ssh flags on real-firefox before local discovery", async () => {
+    await expect(sessionCreate({
+      name: "local-ff",
+      type: "real-firefox",
+      sshPath: "/tmp/fake-ssh",
+      transportHost: "ff-host",
+      remotePort: 9222,
+      localPort: 9333,
+    })).rejects.toThrow(/remote-firefox/);
+    expect(sessionManager.get("local-ff")).toBeUndefined();
+    expect(execFile).not.toHaveBeenCalled();
+  });
+
+  it("requires the four transport flags and refuses a local Firefox profile", async () => {
+    await expect(sessionCreate({ name: "missing-ff", type: "remote-firefox" })).rejects.toThrow(/--ssh-path/);
+    expect(sessionManager.get("missing-ff")).toBeUndefined();
+    await expect(sessionCreate({
+      name: "profile-ff",
+      type: "remote-firefox",
+      sshPath: "/tmp/fake-ssh",
+      transportHost: "ff-host",
+      remotePort: 9222,
+      localPort: 9333,
+      firefoxProfile: "/tmp/not-a-profile",
+    })).rejects.toThrow(/does not read a local profile/);
+    expect(sessionManager.get("profile-ff")).toBeUndefined();
+    expect(execFile).not.toHaveBeenCalled();
+  });
+
+  it("selects an explicit remote-firefox session without local discovery or a protected remote pid", async () => {
+    const parsed = parseCommand([
+      "session", "create", "ff",
+      "--browser", "remote-firefox",
+      "--ssh-path", "/tmp/fake-ssh",
+      "--transport-host", "ff-host",
+      "--remote-port", "9222",
+      "--local-port", "9333",
+    ]);
+    expect(parsed.args).toMatchObject({
+      name: "ff",
+      type: "remote-firefox",
+      sshPath: "/tmp/fake-ssh",
+      transportHost: "ff-host",
+      remotePort: 9222,
+      localPort: 9333,
+    });
+    const dir = await fs.mkdtemp(join(tmpdir(), "bp-remote-firefox-session-"));
+    dirs.push(dir);
+    const sshPath = join(dir, "fake-forward.mjs");
+    await fs.writeFile(sshPath, `#!${process.execPath}
+import { createServer } from "node:net";
+const args = process.argv.slice(2);
+const spec = args[args.indexOf("-L") + 1] || "";
+const port = Number(spec.split(":")[1]);
+createServer((socket) => socket.end()).listen(port, "127.0.0.1");
+`, { mode: 0o700 });
+    const probe = createServer();
+    await new Promise<void>((resolve, reject) => { probe.once("error", reject); probe.listen(0, "127.0.0.1", resolve); });
+    const address = probe.address();
+    const localPort = typeof address === "object" && address ? address.port : 0;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const before = new Set(protectedRealFirefoxPids);
+    const created = await sessionCreate({
+      name: "ff-session",
+      type: "remote-firefox" as BrowserType,
+      sshPath,
+      transportHost: "ff-host",
+      remotePort: 9222,
+      localPort,
+      startupTimeoutMs: 2000,
+    });
+    try {
+      expect(created.data).toMatchObject({ name: "ff-session", type: "remote-firefox" });
+      expect(created.text).toMatch(/not Windows acceptance/);
+      const child = vi.mocked(spawn).mock.results.at(-1)?.value;
+      expect(child?.pid).toBeGreaterThan(1);
+      expect(protectedRemoteEdgePids.has(child!.pid!)).toBe(true);
+      expect(protectedRealFirefoxPids.has(987654)).toBe(false);
+      expect(protectedRealFirefoxPids).toEqual(before);
+      expect(execFile).not.toHaveBeenCalled();
+      expect(sessionManager.get("ff-session")?.type).toBe("remote-firefox");
+      await expect(browserFileUpload({
+        session: "ff-session",
+        selector: "#file",
+        files: ["/tmp/not-a-remote-file.txt"],
+      })).rejects.toThrow(/no remote file transport/);
+      expect(execFile).not.toHaveBeenCalled();
+      await sessionManager.destroy("ff-session");
+      expect(protectedRemoteEdgePids.has(child!.pid!)).toBe(false);
+      expect(pidAlive(child!.pid!)).toBe(false);
+    } finally {
+      await sessionManager.destroy("ff-session").catch(() => {});
+    }
+  });
+
   it("cancels forward readiness and stops only the fake child", async () => {
     const f = await fixture("no-listen");
     const controller = new AbortController();

@@ -1,15 +1,16 @@
 import { chromium, firefox, webkit, _electron, type Browser, type BrowserContext, type Page, type ElectronApplication } from 'playwright';
-import type { BrowserSession, BrowserType, SessionInfo, ConsoleMessage, NetworkRequest, DownloadRecord, ChromiumLaunchOptions, ElectronLaunchOptions, TauriLaunchOptions, RealFirefoxLaunchOptions, RealChromeLaunchOptions, RealSafariLaunchOptions, RemoteEdgeLaunchOptions, RemoteChromeLaunchOptions } from './types.js';
+import type { BrowserSession, BrowserType, SessionInfo, ConsoleMessage, NetworkRequest, DownloadRecord, ChromiumLaunchOptions, ElectronLaunchOptions, TauriLaunchOptions, RealFirefoxLaunchOptions, RealChromeLaunchOptions, RealSafariLaunchOptions, RemoteEdgeLaunchOptions, RemoteChromeLaunchOptions, RemoteFirefoxLaunchOptions } from './types.js';
 import { launchTauri, type TauriSession } from './tauri.js';
 import { connectRealFirefox, RealFirefoxRestoreError, type RealFirefoxSession } from './real-firefox.js';
 import { connectRealChrome, type RealChromeSession } from './real-chrome.js';
 import { connectRemoteEdge, type RemoteEdgeSession } from './remote-edge.js';
 import { connectRemoteChrome, type RemoteChromeSession } from './remote-chrome.js';
+import { connectRemoteFirefox, type RemoteFirefoxSession } from './remote-firefox.js';
 import { connectRealSafari, protectedRealSafariPids, type RealSafariSession } from './real-safari.js';
 import { connectFirefoxExt, type FirefoxExtSession } from './firefox-ext.js';
 import { redactInventoryUrl } from './url.js';
 
-type LaunchOptions = ChromiumLaunchOptions | ElectronLaunchOptions | TauriLaunchOptions | RealFirefoxLaunchOptions | RealChromeLaunchOptions | RealSafariLaunchOptions | RemoteEdgeLaunchOptions | RemoteChromeLaunchOptions;
+type LaunchOptions = ChromiumLaunchOptions | ElectronLaunchOptions | TauriLaunchOptions | RealFirefoxLaunchOptions | RealChromeLaunchOptions | RealSafariLaunchOptions | RemoteEdgeLaunchOptions | RemoteChromeLaunchOptions | RemoteFirefoxLaunchOptions;
 
 class SessionManager {
   private sessions: Map<string, BrowserSession> = new Map();
@@ -23,7 +24,7 @@ class SessionManager {
       throw new Error(`Session '${name}' already exists`);
     }
 
-    if ((type === 'real-firefox' || type === 'real-chrome' || type === 'real-safari' || type === 'firefox-ext' || type === 'remote-edge' || type === 'remote-chrome') && storageState !== undefined) {
+    if ((type === 'real-firefox' || type === 'real-chrome' || type === 'real-safari' || type === 'firefox-ext' || type === 'remote-edge' || type === 'remote-chrome' || type === 'remote-firefox') && storageState !== undefined) {
       throw new Error(
         `storage_load is not supported for ${type} sessions (${type} never imports or stores cookies, storage state, or credentials)`,
       );
@@ -48,6 +49,7 @@ class SessionManager {
     let realFirefox: RealFirefoxSession | FirefoxExtSession | undefined;
     let realChrome: RealChromeSession | undefined;
     let remoteEdge: RemoteEdgeSession | undefined;
+    let remoteFirefox: RemoteFirefoxSession | undefined;
     let remoteChrome: RemoteChromeSession | undefined;
     let realSafari: RealSafariSession | undefined;
     let sessionRef: BrowserSession | undefined;
@@ -140,6 +142,22 @@ class SessionManager {
       browser = realSafari;
       context = undefined as unknown as BrowserContext;
       page = undefined as unknown as Page;
+    } else if (type === 'remote-firefox') {
+      const firefoxLaunch = (launch as RemoteFirefoxLaunchOptions | undefined) ?? {
+        sshPath: '',
+        host: '',
+        remotePort: 0,
+        localPort: 0,
+      };
+      const remote = await connectRemoteFirefox(
+        { ...firefoxLaunch, sessionName: name },
+        { consoleMessages, networkRequests },
+      );
+      remoteFirefox = remote;
+      realFirefox = remote.firefox;
+      browser = remote.firefox;
+      context = undefined as unknown as BrowserContext;
+      page = undefined as unknown as Page;
     } else if (type === 'real-firefox') {
       const ffLaunch = (launch as RealFirefoxLaunchOptions | undefined) ?? {};
       realFirefox = await connectRealFirefox({ ...ffLaunch, sessionName: name }, { consoleMessages, networkRequests });
@@ -200,7 +218,7 @@ class SessionManager {
       throw new Error(`Unknown browser type: ${type}`);
     }
 
-    if (type !== 'tauri' && type !== 'real-firefox' && type !== 'real-chrome' && type !== 'remote-edge' && type !== 'remote-chrome' && type !== 'real-safari' && type !== 'firefox-ext') {
+    if (type !== 'tauri' && type !== 'real-firefox' && type !== 'real-chrome' && type !== 'remote-edge' && type !== 'remote-chrome' && type !== 'remote-firefox' && type !== 'real-safari' && type !== 'firefox-ext') {
       // Set up console message listener
       page.on('console', (msg) => {
         consoleMessages.push({
@@ -265,6 +283,7 @@ class SessionManager {
       realChrome,
       remoteEdge,
       remoteChrome,
+      remoteFirefox,
       realSafari,
     };
     sessionRef = session;
@@ -305,6 +324,8 @@ class SessionManager {
         await session.remoteEdge.close();
       } else if (session.type === 'remote-chrome' && session.remoteChrome) {
         await session.remoteChrome.close();
+      } else if (session.type === 'remote-firefox' && session.remoteFirefox) {
+        await session.remoteFirefox.close();
       } else if (session.type === 'real-chrome' && session.realChrome) {
         await session.realChrome.close();
       } else if (session.type === 'real-safari' && session.realSafari) {
@@ -339,7 +360,7 @@ class SessionManager {
         url: redactInventoryUrl(
           session.type === 'tauri'
             ? String(session.tauri?.hello.href ?? "")
-            : session.type === 'real-firefox' || session.type === 'firefox-ext'
+            : session.type === 'real-firefox' || session.type === 'firefox-ext' || session.type === 'remote-firefox'
             ? String(session.realFirefox?.currentUrl() ?? "")
             : session.type === 'real-chrome' || session.type === 'remote-edge' || session.type === 'remote-chrome'
             ? String(session.realChrome?.currentUrl() ?? "")

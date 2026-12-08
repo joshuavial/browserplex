@@ -1,4 +1,5 @@
 import { connectAttachedFirefox, type RealFirefoxSession } from "./real-firefox.js";
+import { protectedRemoteLoopbackPids } from "./remote-loopback-cdp.js";
 import { startOwnedLoopbackForward } from "./remote-transport.js";
 import type { ConsoleMessage, NetworkRequest } from "./types.js";
 
@@ -10,7 +11,7 @@ export interface RemoteFirefoxLaunchOptions {
   localPort: number;
   /** Total forward + BiDi startup budget, 1–120000 ms. Cleanup has its own bounded waits. */
   startupTimeoutMs?: number;
-  /** Reserved for later session wiring; does not select a local profile. */
+  /** Caller session name. Does not select a local profile. */
   sessionName?: string;
   /** Startup cancellation. Dispatched BiDi creates drain before owned cleanup. */
   signal?: AbortSignal;
@@ -42,6 +43,11 @@ export async function connectRemoteFirefox(
     signal: options.signal,
     extraEnv: options.extraEnv,
   });
+  if (forward.pid > 1) protectedRemoteLoopbackPids.add(forward.pid);
+  const stopForward = async () => {
+    protectedRemoteLoopbackPids.delete(forward.pid);
+    await forward.close();
+  };
   let firefox: RealFirefoxSession | undefined;
   try {
     if (options.signal?.aborted) throw new Error("Remote Firefox startup cancelled");
@@ -63,7 +69,7 @@ export async function connectRemoteFirefox(
           let primary: unknown;
           const forwardLost = !forward.connected();
           try { await attached.close(); } catch (err) { primary = err; }
-          try { await forward.close(); } catch (err) {
+          try { await stopForward(); } catch (err) {
             if (!primary) primary = err;
           }
           if (primary) throw primary;
@@ -75,7 +81,7 @@ export async function connectRemoteFirefox(
   } catch (err) {
     let cleanupFailed = false;
     if (firefox) await firefox.close().catch(() => { cleanupFailed = true; });
-    await forward.close().catch(() => { cleanupFailed = true; });
+    await stopForward().catch(() => { cleanupFailed = true; });
     if (cleanupFailed) {
       throw new Error(`${err instanceof Error ? err.message : String(err)}; owned cleanup could not be confirmed`, { cause: err });
     }
