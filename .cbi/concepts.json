@@ -170,7 +170,7 @@
             {
               "id": "remote-edge",
               "name": "Remote Edge session",
-              "summary": "Starts one owned SSH loopback forward and reads only the local /json/version endpoint, refusing redirects. It rewrites a ws://127.0.0.1 debugger URL with no userinfo onto the local port and attaches through the Chrome CDP proxy. It does not start Edge, read a profile, or launch local Chrome.",
+              "summary": "Starts one owned SSH loopback forward and reads only the local /json/version endpoint, refusing redirects. It rewrites a ws://127.0.0.1 debugger URL with no userinfo onto the local port. An omitted or default port is 80. It does not start Edge, read a profile, or launch local Chrome.",
               "role": "service",
               "files": [
                 "src/core/remote-edge.ts"
