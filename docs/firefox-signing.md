@@ -138,3 +138,8 @@ retained in this worktree only. Commands stop on failure and have a 14-minute ce
 Firefox/Chrome/extension live tests retain their normal default skips; the extension live test
 would install host manifests and is outside this preparation's authority. No hosted CI workflow
 or docs-impact checker exists in this repository.
+
+After the [Electron credential-dialog incident](qa-electron-keychain-incident.md), the macOS full
+QA gate also requires a focused exact-version mock-keychain/no-dialog probe before the full test
+suite. A hidden window and temporary HOME alone do not isolate OS credentials. Electron test
+launches use the verified in-memory mock from process startup; production app sessions are unchanged.

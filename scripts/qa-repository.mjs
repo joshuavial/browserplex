@@ -27,7 +27,7 @@ function stopOwned() { if (active) { try { process.kill(-active.pid, 'SIGKILL');
 const onSignal = () => { stopOwned(); process.exitCode = 1; };
 process.on('SIGTERM', onSignal); process.on('SIGINT', onSignal);
 try {
-  for (const args of [['run', 'build'], ['test'], ['run', 'test:signing'], ['run', 'test:signing:dependency']]) {
+  for (const args of [['run', 'build'], ...(process.platform === 'darwin' ? [['run', 'test:electron:isolation']] : []), ['test'], ['run', 'test:signing'], ['run', 'test:signing:dependency']]) {
     console.log(`QA command: npm ${args.join(' ')}`);
     await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [npm, ...args], { cwd: root, env, stdio: 'inherit', detached: true });

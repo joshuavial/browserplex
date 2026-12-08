@@ -28,7 +28,8 @@
     "sign:firefox": "node scripts/sign-firefox.mjs",
     "test:signing": "node --test scripts/sign-firefox.node-tests.mjs",
     "test:signing:dependency": "node scripts/qa-firefox-signing.mjs",
-    "test:qa": "node scripts/qa-repository.mjs"
+    "test:qa": "node scripts/qa-repository.mjs",
+    "test:electron:isolation": "node scripts/qa-electron-isolation.mjs"
   },
   "keywords": [
     "mcp",
@@ -66,7 +67,7 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "camoufox-js": "^0.8.5",
-    "electron": "^42.3.0",
+    "electron": "42.3.0",
     "typescript": "^5.8.0",
     "vitest": "^3.0.0"
   }
