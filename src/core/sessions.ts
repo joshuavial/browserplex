@@ -345,7 +345,9 @@ class SessionManager {
         }
       }
     } catch (e) {
-      // The session is gone either way, but a Firefox left in robot mode is reported, never swallowed.
+      // The session is gone either way. A Firefox left in robot mode is reported, never swallowed.
+      // Remote Firefox cleanup uncertainty is also a failure, not a successful destroy.
+      if (session.type === "remote-firefox") throw e;
       if (e instanceof RealFirefoxRestoreError) throw e;
       // Browser may already be closed
     }
@@ -382,7 +384,7 @@ class SessionManager {
       try {
         await this.destroy(name);
       } catch (e) {
-        if (e instanceof RealFirefoxRestoreError) console.error(`[sessions] ${e.message}`);
+        if (e instanceof Error) console.error(`[sessions] ${e.message}`);
       }
     }
   }

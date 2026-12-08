@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseCommand } from "../cli/commands.js";
-import { browserFileUpload, sessionCreate } from "../core/actions.js";
+import { browserFileUpload, sessionCreate, sessionDestroy } from "../core/actions.js";
 import { connectAttachedFirefox, connectRealFirefox, protectedRealFirefoxPids, type RealFirefoxSession } from "../core/real-firefox.js";
 import { protectedRemoteEdgePids } from "../core/remote-edge.js";
 import { connectRemoteFirefox, type RemoteFirefoxSession } from "../core/remote-firefox.js";
@@ -493,6 +493,42 @@ createServer((socket) => socket.end()).listen(port, "127.0.0.1");
     } finally {
       await sessionManager.destroy("ff-session").catch(() => {});
     }
+  });
+
+  it("session destroy reports a lost forward instead of success", async () => {
+    const dir = await fs.mkdtemp(join(tmpdir(), "bp-remote-firefox-lost-"));
+    dirs.push(dir);
+    const sshPath = join(dir, "fake-forward.mjs");
+    await fs.writeFile(sshPath, `#!${process.execPath}
+import { createServer } from "node:net";
+const args = process.argv.slice(2);
+const spec = args[args.indexOf("-L") + 1] || "";
+const port = Number(spec.split(":")[1]);
+createServer((socket) => socket.end()).listen(port, "127.0.0.1");
+`, { mode: 0o700 });
+    const probe = createServer();
+    await new Promise<void>((resolve, reject) => { probe.once("error", reject); probe.listen(0, "127.0.0.1", resolve); });
+    const address = probe.address();
+    const localPort = typeof address === "object" && address ? address.port : 0;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    await sessionCreate({
+      name: "ff-lost",
+      type: "remote-firefox" as BrowserType,
+      sshPath,
+      transportHost: "ff-host",
+      remotePort: 9222,
+      localPort,
+      startupTimeoutMs: 2000,
+    });
+    const child = vi.mocked(spawn).mock.results.at(-1)?.value;
+    expect(child?.pid).toBeGreaterThan(1);
+    const exited = new Promise<void>((resolve) => child!.once("exit", () => resolve()));
+    child!.kill("SIGTERM");
+    await exited;
+    await expect(sessionDestroy({ name: "ff-lost" })).rejects.toThrow(/cleanup could not be confirmed/);
+    expect(sessionManager.get("ff-lost")).toBeUndefined();
+    expect(protectedRemoteEdgePids.has(child!.pid!)).toBe(false);
+    expect(execFile).not.toHaveBeenCalled();
   });
 
   it("cancels forward readiness and stops only the fake child", async () => {

@@ -78,6 +78,8 @@ waits: startup cleanup commands up to 2 seconds each, normal teardown commands u
 number of owned contexts. A timed-out create or lost transport can leave remote
 ownership uncertain. The error reports that remote cleanup could not be
 confirmed, closes the owned forward, and does not attempt process recovery.
+Session destroy removes the session and returns that error. It does not
+report a successful destroy.
 
 ## Validation boundary
 
