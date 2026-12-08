@@ -1,0 +1,9 @@
+{
+  "screens": [],
+  "unsketched": [
+    {
+      "component": "src/__tests__/fixtures/electron-app/index.html",
+      "reason": "Minimal Electron integration-test fixture with a heading and button; Browserplex ships CLI, MCP and extension control interfaces rather than a product page."
+    }
+  ]
+}

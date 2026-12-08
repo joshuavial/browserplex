@@ -1,0 +1,792 @@
+{
+  "summary": "Browserplex provides a bp CLI and MCP stdio server for named browser and app automation sessions, backed by shared actions and a persistent local daemon. It supports isolated engines, attached browsers, a Firefox native-messaging extension and optional Firefox signing tooling.",
+  "concepts": [
+    {
+      "id": "interfaces",
+      "name": "Control interfaces",
+      "summary": "Shell and MCP frontends, daemon IPC and Firefox native messaging.",
+      "role": "service",
+      "children": [
+        {
+          "id": "cli",
+          "name": "bp CLI",
+          "summary": "Parses commands, renders replies and provides help, primers and lifecycle controls.",
+          "role": "app",
+          "files": [
+            "src/cli/commands.ts",
+            "src/cli/index.ts",
+            "src/cli/meta.ts",
+            "src/cli/prime.ts"
+          ]
+        },
+        {
+          "id": "daemon",
+          "name": "Session daemon and IPC",
+          "summary": "Owns long-lived browser sessions behind a Unix socket with request framing, client correlation and idle shutdown.",
+          "role": "service",
+          "files": [
+            "src/daemon/client.ts",
+            "src/daemon/protocol.ts",
+            "src/daemon/server.ts"
+          ]
+        },
+        {
+          "id": "mcp",
+          "name": "MCP stdio server",
+          "summary": "Registers typed browser tools and adapts core results to MCP text and image content.",
+          "role": "service",
+          "files": [
+            "src/mcp/server.ts"
+          ]
+        },
+        {
+          "id": "native-host",
+          "name": "Firefox native host",
+          "summary": "Installs a named launcher and bridges native messaging stdio frames to daemon socket messages.",
+          "role": "service",
+          "files": [
+            "src/firefox-ext/host.ts",
+            "src/firefox-ext/install.ts"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "automation",
+      "name": "Browser automation",
+      "summary": "Shared action behavior, session lifecycle, snapshots and browser-specific drivers.",
+      "role": "core",
+      "children": [
+        {
+          "id": "actions",
+          "name": "Shared actions",
+          "summary": "Implements browser and storage tools and dispatches them across supported backends.",
+          "role": "core",
+          "files": [
+            "src/core/actions.ts",
+            "src/core/dispatch.ts"
+          ]
+        },
+        {
+          "id": "sessions",
+          "name": "Named sessions",
+          "summary": "Creates, tracks and destroys browser/app sessions and their activity and event buffers.",
+          "role": "core",
+          "files": [
+            "src/core/sessions.ts",
+            "src/core/reaper.ts"
+          ]
+        },
+        {
+          "id": "snapshots",
+          "name": "Snapshots and locators",
+          "summary": "Builds filtered accessibility trees with refs and resolves selectors and nested iframe scopes.",
+          "role": "core",
+          "files": [
+            "src/core/snapshot.ts",
+            "src/core/locator.ts"
+          ]
+        },
+        {
+          "id": "storage",
+          "name": "Stored browser state",
+          "summary": "Persists domain-scoped browser state and coordinates access with owned expiring locks.",
+          "role": "data",
+          "files": [
+            "src/core/storage.ts"
+          ]
+        },
+        {
+          "id": "contracts",
+          "name": "Runtime and contracts",
+          "summary": "Defines shared browser/session result types, selects defaults, pins Node and redacts inventory URLs.",
+          "role": "core",
+          "files": [
+            "src/core/types.ts",
+            "src/core/url.ts",
+            "src/node-pin.ts"
+          ]
+        },
+        {
+          "id": "adapters",
+          "name": "Browser and app adapters",
+          "summary": "Bridges browser-specific control transports and application automation.",
+          "role": "service",
+          "children": [
+            {
+              "id": "ext-adapter",
+              "name": "Firefox extension adapter",
+              "summary": "Binds sessions to one native-host link and drives bp-owned tabs through extension commands.",
+              "role": "service",
+              "files": [
+                "src/core/firefox-ext.ts"
+              ]
+            },
+            {
+              "id": "bidi",
+              "name": "Firefox BiDi adapter",
+              "summary": "Discovers loopback BiDi endpoints, supports explicit targeted relaunch/restoration and restricts tab ownership.",
+              "role": "service",
+              "files": [
+                "src/core/real-firefox.ts"
+              ]
+            },
+            {
+              "id": "cdp",
+              "name": "Chrome CDP adapter",
+              "summary": "Attaches through a loopback filtering proxy that exposes only bp-owned background targets.",
+              "role": "service",
+              "files": [
+                "src/core/real-chrome.ts"
+              ]
+            },
+            {
+              "id": "tauri",
+              "name": "Tauri automation bridge",
+              "summary": "Launches automation-enabled Tauri apps, exchanges WebSocket commands and captures webview screenshots.",
+              "role": "service",
+              "files": [
+                "src/core/tauri.ts"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "extension",
+      "name": "Firefox WebExtension",
+      "summary": "Toolbar-controlled native messaging endpoint that drives only tabs it creates.",
+      "role": "app",
+      "files": [
+        "firefox-ext/background.js",
+        "firefox-ext/manifest.json"
+      ]
+    },
+    {
+      "id": "validation",
+      "name": "Verification suites",
+      "summary": "Unit, browser integration, subprocess end-to-end and offline signing verification.",
+      "role": "core",
+      "children": [
+        {
+          "id": "unit-tests",
+          "name": "Unit and protocol tests",
+          "summary": "Exercises command/schema contracts, framing and adapters with mocks and local protocol fixtures; the reaper suite also creates synthetic processes.",
+          "role": "core",
+          "files": [
+            "src/__tests__/commands.test.ts",
+            "src/__tests__/mcp-schema.test.ts",
+            "src/__tests__/protocol.test.ts",
+            "src/__tests__/firefox-ext-unit.test.ts",
+            "src/__tests__/real-chrome-unit.test.ts",
+            "src/__tests__/real-firefox-unit.test.ts",
+            "src/__tests__/reaper.test.ts",
+            "src/__tests__/tauri.test.ts",
+            "vitest.config.ts"
+          ],
+          "entry": false
+        },
+        {
+          "id": "integration-tests",
+          "name": "Browser and MCP integration tests",
+          "summary": "Exercises live browser actions, storage, forms, downloads and MCP stdio; attached-browser suites are explicitly opt-in and use disposable profiles.",
+          "role": "core",
+          "files": [
+            "src/__tests__/downloads.test.ts",
+            "src/__tests__/electron.test.ts",
+            "src/__tests__/firefox-ext-live.test.ts",
+            "src/__tests__/forms.test.ts",
+            "src/__tests__/integration.test.ts",
+            "src/__tests__/real-chrome-live.test.ts",
+            "src/__tests__/real-firefox-live.test.ts",
+            "src/__tests__/sessions.test.ts",
+            "src/__tests__/storage.test.ts",
+            "src/__tests__/url-redaction.test.ts"
+          ],
+          "entry": false
+        },
+        {
+          "id": "e2e-tests",
+          "name": "CLI and daemon end-to-end tests",
+          "summary": "Starts compiled CLI/daemon subprocesses with isolated runtime directories to verify persistence, RPC, large output and idle cleanup.",
+          "role": "core",
+          "files": [
+            "src/__tests__/cli-e2e.test.ts",
+            "src/__tests__/daemon.test.ts"
+          ],
+          "entry": false
+        },
+        {
+          "id": "electron-fixture",
+          "name": "Electron test fixture",
+          "summary": "Provides a hidden Electron renderer fixture with throwaway profile data and prohibited macOS activation for automation integration tests.",
+          "role": "app",
+          "files": [
+            "src/__tests__/fixtures/electron-app/index.html",
+            "src/__tests__/fixtures/electron-app/main.js",
+            "src/__tests__/fixtures/electron-app/package.json"
+          ],
+          "entry": false
+        },
+        {
+          "id": "signing-tests",
+          "name": "Offline signing verification",
+          "summary": "Verifies signing with fake signers and the pinned web-ext dependency against a loopback mock, with no real AMO signing or Firefox acceptance. Includes the private-runtime full gate and a Darwin mock-only Electron 42.3.0 probe: a read-only metadata observer samples through shutdown, the renderer is timer-polled with a loaded-Mac startup allowance, and encryption checks are synthetic.",
+          "role": "core",
+          "files": [
+            "scripts/sign-firefox.node-tests.mjs",
+            "scripts/check-signing-preparation.sh",
+            "scripts/qa-firefox-signing.mjs",
+            "scripts/qa-repository.mjs",
+            "scripts/electron-test-runtime.mjs",
+            "scripts/qa-electron-isolation.mjs",
+            "tools/qa/electron-dialog-observer.c"
+          ],
+          "entry": false
+        }
+      ]
+    },
+    {
+      "id": "delivery",
+      "name": "Delivery and project guidance",
+      "summary": "Build metadata, optional signing tools and maintained operational documentation.",
+      "role": "app",
+      "children": [
+        {
+          "id": "signing",
+          "name": "Optional Firefox signing",
+          "summary": "Pins local web-ext and wraps signing of a clean committed extension snapshot with isolated scratch space and suppressed diagnostics.",
+          "role": "app",
+          "files": [
+            "scripts/sign-firefox.mjs",
+            "tools/firefox-sign/package.json",
+            "tools/firefox-sign/package-lock.json"
+          ]
+        },
+        {
+          "id": "build",
+          "name": "Build and package metadata",
+          "summary": "Defines the Node package, TypeScript compilation, dependency lockfile and development workflow.",
+          "role": "app",
+          "files": [
+            ".etude/evals/plan-rubric.md",
+            ".etude/evals/test-plan-rubric.md",
+            ".etude/workflow.yaml",
+            ".gitignore",
+            ".nvmrc",
+            "LICENSE",
+            "package-lock.json",
+            "package.json",
+            "tsconfig.json"
+          ]
+        },
+        {
+          "id": "guidance",
+          "name": "Usage and development guidance",
+          "summary": "Documents browser backends, CLI/MCP usage, extension installation and signing preparation alongside plans and verification records. Includes the Electron QA credential-dialog incident, covering mock-only pinned Electron, a read-only metadata observer through shutdown, and no real signing or Firefox acceptance.",
+          "role": "app",
+          "files": [
+            "CHANGELOG.md",
+            "README.md",
+            "docs/firefox-ext-acceptance.md",
+            "docs/firefox-ext.md",
+            "docs/firefox-signing.md",
+            "docs/qa-electron-keychain-incident.md",
+            "docs/plans/bp-cli.md",
+            "docs/plans/process/browserplex-2mv-DOCS.md",
+            "docs/plans/process/browserplex-2mv-PLAN.md",
+            "docs/plans/process/browserplex-2mv-VERIFY.md",
+            "docs/plans/process/browserplex-7p0.1-DOCS.md",
+            "docs/plans/process/browserplex-7p0.1-PLAN.md",
+            "docs/plans/process/browserplex-7p0.1-VERIFY.md",
+            "docs/plans/process/browserplex-7p0.2-DOCS.md",
+            "docs/plans/process/browserplex-7p0.2-PLAN.md",
+            "docs/plans/process/browserplex-7p0.2-VERIFY.md",
+            "docs/plans/process/browserplex-7p0.3-DOCS.md",
+            "docs/plans/process/browserplex-7p0.3-PLAN.md",
+            "docs/plans/process/browserplex-7p0.3-VERIFY.md",
+            "docs/plans/process/browserplex-7p0.4-DOCS.md",
+            "docs/plans/process/browserplex-7p0.4-PLAN.md",
+            "docs/plans/process/browserplex-7p0.4-VERIFY.md",
+            "docs/plans/process/browserplex-7p0.5-DOCS.md",
+            "docs/plans/process/browserplex-7p0.5-PLAN.md",
+            "docs/plans/process/browserplex-7p0.5-VERIFY.md",
+            "docs/plans/process/browserplex-7p0.6-DOCS.md",
+            "docs/plans/process/browserplex-7p0.6-PLAN.md",
+            "docs/plans/process/browserplex-7p0.6-VERIFY.md",
+            "docs/plans/process/browserplex-7p0.7-DOCS.md",
+            "docs/plans/process/browserplex-7p0.7-PLAN.md",
+            "docs/plans/process/browserplex-7p0.7-VERIFY.md",
+            "docs/plans/process/browserplex-le1-VERIFY.md",
+            "docs/real-chrome.md",
+            "docs/real-firefox.md",
+            "docs/tauri.md"
+          ]
+        }
+      ]
+    }
+  ],
+  "externals": [
+    {
+      "id": "browser-runtime",
+      "name": "Playwright browser and Electron runtimes",
+      "summary": "Locally installed browser engines and Electron apps launched through Playwright.",
+      "kind": "platform"
+    },
+    {
+      "id": "user-firefox",
+      "name": "Existing Firefox",
+      "summary": "User Firefox controlled through native messaging or an explicitly enabled loopback BiDi endpoint.",
+      "kind": "platform"
+    },
+    {
+      "id": "user-chrome",
+      "name": "Existing Chrome",
+      "summary": "User Chrome exposing a loopback CDP endpoint with user authorization.",
+      "kind": "platform"
+    },
+    {
+      "id": "tauri-app",
+      "name": "Tauri automation app",
+      "summary": "External application implementing the concierge automation WebSocket protocol.",
+      "kind": "platform"
+    },
+    {
+      "id": "local-state",
+      "name": "Local browserplex storage",
+      "summary": "Runtime socket, session files and owned process ledger stored on disk.",
+      "kind": "storage"
+    },
+    {
+      "id": "web-ext",
+      "name": "Pinned local web-ext",
+      "summary": "Optional signing CLI that contacts Mozilla signing services only when explicitly run.",
+      "kind": "cli"
+    }
+  ],
+  "relationships": [
+    {
+      "from": "unit-tests",
+      "to": "cli",
+      "label": "tests bp CLI",
+      "basis": "imports"
+    },
+    {
+      "from": "e2e-tests",
+      "to": "daemon",
+      "label": "tests Session daemon and IPC",
+      "basis": "imports"
+    },
+    {
+      "from": "integration-tests",
+      "to": "actions",
+      "label": "tests Shared actions",
+      "basis": "imports"
+    },
+    {
+      "from": "integration-tests",
+      "to": "native-host",
+      "label": "tests Firefox native host",
+      "basis": "imports"
+    },
+    {
+      "from": "unit-tests",
+      "to": "actions",
+      "label": "tests Shared actions",
+      "basis": "imports"
+    },
+    {
+      "from": "unit-tests",
+      "to": "ext-adapter",
+      "label": "tests Firefox extension adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "unit-tests",
+      "to": "native-host",
+      "label": "tests Firefox native host",
+      "basis": "imports"
+    },
+    {
+      "from": "unit-tests",
+      "to": "daemon",
+      "label": "tests Session daemon and IPC",
+      "basis": "imports"
+    },
+    {
+      "from": "integration-tests",
+      "to": "cdp",
+      "label": "tests Chrome CDP adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "unit-tests",
+      "to": "cdp",
+      "label": "tests Chrome CDP adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "unit-tests",
+      "to": "tauri",
+      "label": "tests Tauri automation bridge",
+      "basis": "imports"
+    },
+    {
+      "from": "integration-tests",
+      "to": "bidi",
+      "label": "tests Firefox BiDi adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "unit-tests",
+      "to": "bidi",
+      "label": "tests Firefox BiDi adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "unit-tests",
+      "to": "sessions",
+      "label": "tests Named sessions",
+      "basis": "imports"
+    },
+    {
+      "from": "integration-tests",
+      "to": "contracts",
+      "label": "tests Runtime and contracts",
+      "basis": "imports"
+    },
+    {
+      "from": "cli",
+      "to": "contracts",
+      "label": "uses Runtime and contracts",
+      "basis": "imports"
+    },
+    {
+      "from": "cli",
+      "to": "daemon",
+      "label": "uses Session daemon and IPC",
+      "basis": "imports"
+    },
+    {
+      "from": "actions",
+      "to": "snapshots",
+      "label": "uses Snapshots and locators",
+      "basis": "imports"
+    },
+    {
+      "from": "actions",
+      "to": "contracts",
+      "label": "uses Runtime and contracts",
+      "basis": "imports"
+    },
+    {
+      "from": "ext-adapter",
+      "to": "bidi",
+      "label": "uses Firefox BiDi adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "ext-adapter",
+      "to": "contracts",
+      "label": "uses Runtime and contracts",
+      "basis": "imports"
+    },
+    {
+      "from": "cdp",
+      "to": "contracts",
+      "label": "uses Runtime and contracts",
+      "basis": "imports"
+    },
+    {
+      "from": "bidi",
+      "to": "snapshots",
+      "label": "uses Snapshots and locators",
+      "basis": "imports"
+    },
+    {
+      "from": "bidi",
+      "to": "contracts",
+      "label": "uses Runtime and contracts",
+      "basis": "imports"
+    },
+    {
+      "from": "sessions",
+      "to": "ext-adapter",
+      "label": "uses Firefox extension adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "sessions",
+      "to": "cdp",
+      "label": "uses Chrome CDP adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "sessions",
+      "to": "bidi",
+      "label": "uses Firefox BiDi adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "sessions",
+      "to": "tauri",
+      "label": "uses Tauri automation bridge",
+      "basis": "imports"
+    },
+    {
+      "from": "sessions",
+      "to": "contracts",
+      "label": "uses Runtime and contracts",
+      "basis": "imports"
+    },
+    {
+      "from": "daemon",
+      "to": "actions",
+      "label": "uses Shared actions",
+      "basis": "imports"
+    },
+    {
+      "from": "daemon",
+      "to": "ext-adapter",
+      "label": "uses Firefox extension adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "daemon",
+      "to": "sessions",
+      "label": "uses Named sessions",
+      "basis": "imports"
+    },
+    {
+      "from": "native-host",
+      "to": "daemon",
+      "label": "uses Session daemon and IPC",
+      "basis": "imports"
+    },
+    {
+      "from": "mcp",
+      "to": "actions",
+      "label": "uses Shared actions",
+      "basis": "imports"
+    },
+    {
+      "from": "signing-tests",
+      "to": "signing",
+      "label": "tests Optional Firefox signing",
+      "basis": "imports"
+    },
+    {
+      "from": "integration-tests",
+      "to": "sessions",
+      "label": "tests Named sessions",
+      "basis": "imports"
+    },
+    {
+      "from": "unit-tests",
+      "to": "contracts",
+      "label": "tests Runtime and contracts",
+      "basis": "imports"
+    },
+    {
+      "from": "integration-tests",
+      "to": "storage",
+      "label": "tests Stored browser state",
+      "basis": "imports"
+    },
+    {
+      "from": "cli",
+      "to": "native-host",
+      "label": "uses Firefox native host",
+      "basis": "imports"
+    },
+    {
+      "from": "actions",
+      "to": "sessions",
+      "label": "uses Named sessions",
+      "basis": "imports"
+    },
+    {
+      "from": "actions",
+      "to": "storage",
+      "label": "uses Stored browser state",
+      "basis": "imports"
+    },
+    {
+      "from": "snapshots",
+      "to": "contracts",
+      "label": "uses Runtime and contracts",
+      "basis": "imports"
+    },
+    {
+      "from": "storage",
+      "to": "contracts",
+      "label": "uses Runtime and contracts",
+      "basis": "imports"
+    },
+    {
+      "from": "contracts",
+      "to": "ext-adapter",
+      "label": "uses Firefox extension adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "contracts",
+      "to": "cdp",
+      "label": "uses Chrome CDP adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "contracts",
+      "to": "bidi",
+      "label": "uses Firefox BiDi adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "contracts",
+      "to": "tauri",
+      "label": "uses Tauri automation bridge",
+      "basis": "imports"
+    },
+    {
+      "from": "daemon",
+      "to": "bidi",
+      "label": "uses Firefox BiDi adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "native-host",
+      "to": "ext-adapter",
+      "label": "uses Firefox extension adapter",
+      "basis": "imports"
+    },
+    {
+      "from": "mcp",
+      "to": "sessions",
+      "label": "uses Named sessions",
+      "basis": "imports"
+    },
+    {
+      "from": "mcp",
+      "to": "contracts",
+      "label": "uses Runtime and contracts",
+      "basis": "imports"
+    },
+    {
+      "from": "daemon",
+      "to": "ext-adapter",
+      "label": "accepts native-host links"
+    },
+    {
+      "from": "native-host",
+      "to": "extension",
+      "label": "relays command and reply frames",
+      "via": "native messaging stdio",
+      "at": "src/firefox-ext/host.ts:run"
+    },
+    {
+      "from": "ext-adapter",
+      "to": "extension",
+      "label": "executes commands on owned tabs",
+      "via": "Unix socket and native messaging",
+      "at": "src/core/firefox-ext.ts:extCommand"
+    },
+    {
+      "from": "cli",
+      "to": "daemon",
+      "label": "auto-spawns and queries daemon",
+      "kind": "hosts"
+    },
+    {
+      "from": "unit-tests",
+      "to": "mcp",
+      "label": "verifies MCP stdio server"
+    },
+    {
+      "from": "unit-tests",
+      "to": "automation",
+      "label": "verifies Browser automation"
+    },
+    {
+      "from": "integration-tests",
+      "to": "mcp",
+      "label": "verifies MCP stdio server"
+    },
+    {
+      "from": "integration-tests",
+      "to": "automation",
+      "label": "verifies Browser automation"
+    },
+    {
+      "from": "integration-tests",
+      "to": "electron-fixture",
+      "label": "verifies Electron test fixture"
+    },
+    {
+      "from": "e2e-tests",
+      "to": "cli",
+      "label": "verifies bp CLI"
+    },
+    {
+      "from": "e2e-tests",
+      "to": "automation",
+      "label": "verifies Browser automation"
+    },
+    {
+      "from": "sessions",
+      "to": "browser-runtime",
+      "label": "launches engines and Electron apps",
+      "via": "Playwright API",
+      "at": "src/core/sessions.ts:SessionManager.createWithStorage"
+    },
+    {
+      "from": "bidi",
+      "to": "user-firefox",
+      "label": "controls owned contexts",
+      "via": "loopback WebDriver BiDi",
+      "at": "src/core/real-firefox.ts:connectRealFirefox"
+    },
+    {
+      "from": "cdp",
+      "to": "user-chrome",
+      "label": "filters CDP access to owned targets",
+      "via": "loopback CDP WebSocket proxy",
+      "at": "src/core/real-chrome.ts:connectRealChrome"
+    },
+    {
+      "from": "extension",
+      "to": "user-firefox",
+      "label": "runs as a toolbar-controlled extension",
+      "via": "WebExtension browser API",
+      "at": "firefox-ext/background.js:connect"
+    },
+    {
+      "from": "tauri",
+      "to": "tauri-app",
+      "label": "launches and controls app",
+      "via": "child process and local WebSocket",
+      "at": "src/core/tauri.ts:launchTauri"
+    },
+    {
+      "from": "storage",
+      "to": "local-state",
+      "label": "saves and loads browser state",
+      "via": "filesystem JSON",
+      "at": "src/core/storage.ts:StorageManager.save"
+    },
+    {
+      "from": "daemon",
+      "to": "local-state",
+      "label": "listens on private socket",
+      "via": "Unix socket",
+      "at": "src/daemon/server.ts:main"
+    },
+    {
+      "from": "signing",
+      "to": "web-ext",
+      "label": "runs isolated unlisted signing",
+      "via": "child process",
+      "at": "scripts/sign-firefox.mjs:signFirefox"
+    }
+  ]
+}

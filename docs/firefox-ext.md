@@ -3,8 +3,8 @@
 `firefox-ext` drives your normal Firefox, with your profile and logins, through a small bp
 WebExtension and a native-messaging host. Firefox keeps running normally: there is no
 `--remote-debugging-port`, so Firefox never enters WebDriver ("robot") mode. `navigator.webdriver`
-stays `false`, the address bar has no robot stripes, and sites behind Cloudflare treat the browser
-as an ordinary one.
+stays `false`, the address bar has no robot stripes, and the browser uses its ordinary extension path. Sites, including Cloudflare-protected sites,
+may still challenge it; [acceptance](firefox-ext-acceptance.md) records observations.
 
 Use `firefox-ext` for your own Firefox. `real-firefox` (WebDriver BiDi) is the fallback; it needs the
 remote port, which turns robot mode on (see [real-firefox.md](real-firefox.md)).
@@ -40,8 +40,9 @@ bundled with the extension.
    `~/Library/Application Support/Mozilla/NativeMessagingHosts/browserplex.json` (Linux:
    `~/.mozilla/native-messaging-hosts/browserplex.json`). Re-run it after upgrading Node or moving bp.
 2. Install the add-on. Release Firefox only installs signed add-ons: `npm run build` produces the
-   unsigned `dist/browserplex-firefox.xpi`, and `npm run sign:firefox` signs it as an unlisted AMO add-on
-   using `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` from the environment (the account owner's AMO API keys).
+   unsigned `dist/browserplex-firefox.xpi`, while the separately authorized `npm run sign:firefox` builds and signs an unlisted AMO add-on
+   from committed `firefox-ext/` source, never that unsigned XPI. See [safe signing](firefox-signing.md)
+   for the pinned local tool, environment inputs, clean-checkout requirement and output location.
    Open the signed `.xpi` in Firefox to install it.
 3. Restart Firefox so it picks up the native-host manifest.
 4. Click the bp toolbar button. Control is **off** after install; the button shows a red `ON` badge

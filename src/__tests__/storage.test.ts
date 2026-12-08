@@ -1,11 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import * as os from 'os';
+import { BASE_DIR } from '../daemon/protocol.js';
 import { storageManager } from '../core/storage.js';
 import { sessionManager } from '../core/sessions.js';
 
-const SESSIONS_DIR = path.join(os.homedir(), '.browserplex', 'sessions');
+const SESSIONS_DIR = path.join(BASE_DIR, 'sessions');
 const TEST_DOMAIN = 'test.example.com';
 const TEST_SESSION = 'test-session';
 

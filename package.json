@@ -25,7 +25,11 @@
     "test:firefox-ext": "FIREFOX_EXT_TEST=1 vitest run src/__tests__/firefox-ext-live.test.ts",
     "prepublishOnly": "npm run build && npm test",
     "build:firefox-ext": "rm -f dist/browserplex-firefox.xpi && mkdir -p dist && cd firefox-ext && zip -qr -X ../dist/browserplex-firefox.xpi manifest.json background.js",
-    "sign:firefox": "test -n \"$AMO_JWT_ISSUER\" && test -n \"$AMO_JWT_SECRET\" || { echo \"set AMO_JWT_ISSUER and AMO_JWT_SECRET\" >&2; exit 1; }; npx --yes web-ext@8 sign --source-dir firefox-ext --artifacts-dir dist --channel unlisted --api-key \"$AMO_JWT_ISSUER\" --api-secret \"$AMO_JWT_SECRET\""
+    "sign:firefox": "node scripts/sign-firefox.mjs",
+    "test:signing": "node --test scripts/sign-firefox.node-tests.mjs",
+    "test:signing:dependency": "node scripts/qa-firefox-signing.mjs",
+    "test:qa": "node scripts/qa-repository.mjs",
+    "test:electron:isolation": "node scripts/qa-electron-isolation.mjs"
   },
   "keywords": [
     "mcp",
@@ -63,7 +67,7 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "camoufox-js": "^0.8.5",
-    "electron": "^42.3.0",
+    "electron": "42.3.0",
     "typescript": "^5.8.0",
     "vitest": "^3.0.0"
   }

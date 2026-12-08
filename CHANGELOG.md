@@ -14,7 +14,7 @@
   daemon's unix socket. No remote-debugging port, so no WebDriver robot mode (`navigator.webdriver`
   stays `false`). Toolbar button turns control on and off (off by default); bp opens and drives only
   its own background tabs. `npm run build` also produces the unsigned `dist/browserplex-firefox.xpi`;
-  `npm run sign:firefox` signs it with `AMO_JWT_ISSUER`/`AMO_JWT_SECRET`. See `docs/firefox-ext.md`.
+  `npm run sign:firefox` builds/signs committed extension source with `AMO_JWT_ISSUER`/`AMO_JWT_SECRET`. See `docs/firefox-ext.md`.
 - **`bp emulate-media --color-scheme dark|light|no-preference|system`** (MCP `browser_emulate_media`):
   calls Playwright `page.emulateMedia` on the session's current page without a new context or
   navigation. `system` clears the emulation so the page follows the OS appearance.
