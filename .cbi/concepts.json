@@ -1,5 +1,5 @@
 {
-  "summary": "Browserplex provides a bp CLI and MCP stdio server for named browser and app automation sessions, backed by shared actions and a persistent local daemon. It supports isolated engines, attached browsers, a Firefox native-messaging extension, an owned safaridriver session, and explicit remote-edge, remote-chrome, and remote-firefox SSH loopbacks. Those remote sessions do not start a browser or attach a local one. A mock is not Windows acceptance.",
+  "summary": "Browserplex provides a bp CLI and MCP stdio server for named browser and app automation sessions, backed by shared actions and a persistent local daemon. It supports isolated engines, attached browsers, a Firefox native-messaging extension, an owned safaridriver session, and explicit remote-edge, remote-chrome, and remote-firefox SSH loopbacks. A lost remote-firefox forward makes session destroy report cleanup uncertainty. A mock is not Windows acceptance.",
   "concepts": [
     {
       "id": "interfaces",
@@ -70,7 +70,7 @@
         {
           "id": "sessions",
           "name": "Named sessions",
-          "summary": "Creates, tracks and destroys browser/app sessions and their activity and event buffers.",
+          "summary": "Creates, tracks and destroys browser and app sessions and their activity buffers. Destroying remote-firefox removes the session and rethrows cleanup uncertainty instead of reporting success.",
           "role": "core",
           "files": [
             "src/core/sessions.ts",
@@ -189,7 +189,7 @@
             {
               "id": "remote-firefox",
               "name": "Remote Firefox session",
-              "summary": "Starts an owned SSH loopback from an explicit executable, host, and ports, then attaches to Firefox BiDi at ws://127.0.0.1:<localPort>/session. It protects only that forward pid, never moz:processID. Close ends the BiDi session and then the forward. File upload is unsupported. A mock run is not Windows acceptance.",
+              "summary": "Starts an owned SSH loopback from an explicit executable, host, and ports, then attaches to Firefox BiDi at ws://127.0.0.1:<localPort>/session. It protects only that forward pid, never moz:processID. Close ends the BiDi session and then the forward. Session destroy returns cleanup uncertainty instead of success. File upload is unsupported. A mock run is not Windows acceptance.",
               "role": "service",
               "files": [
                 "src/core/remote-firefox.ts"
