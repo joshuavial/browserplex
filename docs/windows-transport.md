@@ -1,0 +1,33 @@
+# Windows transport
+
+`src/core/remote-transport.ts` starts an owned SSH local forward for a later Windows browser session. This page is the local contract. It is not a claim that Edge, Chrome, or Firefox on the NUC was reached.
+
+## Forward
+
+`startOwnedLoopbackForward` spawns the caller-supplied executable with `shell: false` and no remote command:
+
+```text
+-N
+-o BatchMode=yes
+-o ExitOnForwardFailure=yes
+-o ConnectTimeout=<seconds>
+-L 127.0.0.1:<localPort>:127.0.0.1:<remotePort>
+--
+<host>
+```
+
+`ConnectTimeout` is `max(1, ceil(startupTimeoutMs / 1000))`. The module's own `startupTimeoutMs` (1 through 120000) is the startup bound. There is no default SSH binary.
+
+The SSH destination is one token: a hostname or `user@host`, using letters, digits, `.`, `_`, and `-`. A leading `-`, a colon, whitespace, or any other character is rejected, so a password or a shell command cannot ride in the host. Both ends of `-L` are the literal address `127.0.0.1`. The remote port is the port a Windows browser would bind on the remote loopback. This module does not open that browser.
+
+`BatchMode=yes` only tells SSH to fail instead of prompting. It does not stop SSH from reading a config file, an agent socket, or default keys. The module puts no identity file, password, or key material in argv, the handle, or error text. Stderr that contains a private-key banner is dropped from the error. The child environment is `PATH` plus an explicit `extraEnv` map. The parent environment is not copied.
+
+If `127.0.0.1:localPort` is already accepting, the module throws and does not spawn. If the child exits, the timer fires, or the abort signal fires before the local port accepts, the module signals that child and throws. It does not return a handle for a dead child. `connected()` becomes false when that child exits later. `close()` sends `SIGTERM`, then `SIGKILL` if needed, and only to the pid it spawned. Pid 0 and pid 1 are never signalled.
+
+## What this does not do
+
+No CLI flag, session type, or browser adapter calls this yet. `validateLoopbackWsUrl` in `src/core/real-firefox.ts` remains the Firefox rule for `ws://127.0.0.1:<port>/session`. Wiring a forwarded port into Edge, Chrome, or Firefox is a separate bead (`browserplex-3g4.2` through `.4`).
+
+Tests in `src/__tests__/remote-transport.test.ts` run a temporary fake executable and a synthetic `127.0.0.1` listener. They do not run `/usr/bin/ssh` or contact a host. A passing test does not mean the Windows tunnel works.
+
+The NUC's Ubuntu WSL distro is the production NAS. Nothing in this module authorizes an SSH, WSL, or browser command against it.
