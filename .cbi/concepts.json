@@ -166,7 +166,7 @@
     {
       "id": "validation",
       "name": "Verification suites",
-      "summary": "Unit, browser integration, subprocess end-to-end and offline signing verification.",
+      "summary": "Unit, browser integration, subprocess end-to-end, offline signing verification and owned Firefox upload QA.",
       "role": "core",
       "children": [
         {
@@ -244,6 +244,17 @@
             "tools/qa/electron-dialog-observer.c"
           ],
           "entry": false
+        },
+        {
+          "id": "firefox-testing",
+          "name": "Firefox testing",
+          "summary": "Runs the owned Firefox upload fixture through the compiled CLI, an in-process Unix wire bridge and shared actions, never the production daemon. It binds Firefox 161.0.1 and a fresh headless private profile, disables OS-certificate and enterprise-root loading, sets NSS nocertdb, and uses synthetic loopback files. Node tests cover inert import and the existing-only bridge refusal without launching Firefox; the real fixture is unexecuted, and the map does not record a pass or an X upload.",
+          "role": "core",
+          "files": [
+            "scripts/qa-firefox-upload.mjs",
+            "scripts/qa-firefox-upload.node-tests.mjs"
+          ],
+          "entry": false
         }
       ]
     },
@@ -284,7 +295,7 @@
         {
           "id": "guidance",
           "name": "Usage and development guidance",
-          "summary": "Documents browser backends, CLI/MCP usage, extension installation and signing preparation alongside plans and verification records. Includes the Electron QA credential-dialog incident, covering mock-only pinned Electron, a read-only metadata observer through shutdown, and no real signing or Firefox acceptance.",
+          "summary": "Documents browser backends, CLI/MCP usage, extension installation and signing preparation alongside plans and verification records. Includes the Electron QA credential-dialog incident, covering mock-only pinned Electron, a read-only metadata observer through shutdown, and no real signing or Firefox acceptance. docs/real-firefox.md records background-tab UI limits for file selection, with primary Firefox 161.0.1 sources for the OS-certificate, enterprise-root and NSS nocertdb startup boundary.",
           "role": "app",
           "files": [
             "CHANGELOG.md",
@@ -787,6 +798,28 @@
       "label": "runs isolated unlisted signing",
       "via": "child process",
       "at": "scripts/sign-firefox.mjs:signFirefox"
+    },
+    {
+      "from": "firefox-testing",
+      "to": "bidi",
+      "label": "tests Firefox BiDi file selection"
+    },
+    {
+      "from": "firefox-testing",
+      "to": "actions",
+      "label": "tests shared upload action"
+    },
+    {
+      "from": "firefox-testing",
+      "to": "cli",
+      "label": "drives the compiled bp CLI"
+    },
+    {
+      "from": "firefox-testing",
+      "to": "user-firefox",
+      "label": "launches a fresh headless private profile",
+      "via": "spawned Firefox process",
+      "at": "scripts/qa-firefox-upload.mjs:startFirefox"
     }
   ]
 }
