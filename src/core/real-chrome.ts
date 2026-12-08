@@ -129,6 +129,37 @@ const OWNED_TAB_POPUP_GUARD_SCRIPT = `(() => {
     } catch {}
   };
 
+  // Page onsubmit handlers run after capture and can set target/_blank then.
+  // A bubble listener armed before that phase rewrites the final target.
+  const coerceSubmissionTarget = (form, submitter) => {
+    coerceBaseTargets();
+    if (form && typeof form.getAttribute === "function" && !isSameTabTarget(form.getAttribute("target"))) {
+      form.setAttribute("target", "_self");
+    }
+    if (
+      submitter &&
+      typeof submitter.getAttribute === "function" &&
+      !isSameTabTarget(submitter.getAttribute("formtarget"))
+    ) {
+      submitter.setAttribute("formtarget", "_self");
+    }
+  };
+
+  const armedForms = new WeakSet();
+  const armForm = (form) => {
+    if (!form || typeof form.addEventListener !== "function" || armedForms.has(form)) return;
+    try {
+      form.addEventListener(
+        "submit",
+        (ev) => {
+          coerceSubmissionTarget(form, ev.submitter);
+        },
+        false,
+      );
+      armedForms.add(form);
+    } catch {}
+  };
+
   window.addEventListener(
     "click",
     (ev) => {
@@ -143,7 +174,9 @@ const OWNED_TAB_POPUP_GUARD_SCRIPT = `(() => {
           // Submit controls: click is composed, so this also covers forms inside shadow roots,
           // whose submit event never reaches the window listener below.
           const form = node.form;
+          if (tag === "FORM") armForm(node);
           if ((tag === "BUTTON" || tag === "INPUT") && form && typeof form.getAttribute === "function") {
+            armForm(form);
             if (!isSameTabTarget(form.getAttribute("target"))) form.setAttribute("target", "_self");
             if (!isSameTabTarget(node.getAttribute("formtarget"))) node.setAttribute("formtarget", "_self");
           }
@@ -162,6 +195,7 @@ const OWNED_TAB_POPUP_GUARD_SCRIPT = `(() => {
       coerceBaseTargets();
       const path = typeof ev.composedPath === "function" ? ev.composedPath() : [ev.target];
       const form = path[0] && path[0].form;
+      if (form && typeof form.addEventListener === "function") armForm(form);
       if (form && typeof form.getAttribute === "function" && !isSameTabTarget(form.getAttribute("target"))) {
         form.setAttribute("target", "_self");
       }
@@ -182,37 +216,34 @@ const OWNED_TAB_POPUP_GUARD_SCRIPT = `(() => {
   window.addEventListener(
     "submit",
     (ev) => {
-      coerceBaseTargets();
       const form = ev.target;
-      if (form && typeof form.getAttribute === "function" && !isSameTabTarget(form.getAttribute("target"))) {
-        form.setAttribute("target", "_self");
+      if (form && typeof form.tagName === "string" && form.tagName.toUpperCase() === "FORM") {
+        // Registered during capture, so it is on the form for the bubble phase of this same event,
+        // after onsubmit, including when the handler calls stopPropagation.
+        armForm(form);
       }
-      const submitter = ev.submitter;
-      if (
-        submitter &&
-        typeof submitter.getAttribute === "function" &&
-        !isSameTabTarget(submitter.getAttribute("formtarget"))
-      ) {
-        submitter.setAttribute("formtarget", "_self");
-      }
+      coerceSubmissionTarget(form, ev.submitter);
     },
     true,
   );
 
+  window.addEventListener(
+    "submit",
+    (ev) => {
+      coerceSubmissionTarget(ev.target, ev.submitter);
+    },
+    false,
+  );
+
   // Native form.submit() fires no submit event, and requestSubmit() inside a shadow root never
-  // reaches the window listener, so coerce targets on both methods too.
+  // reaches the window listener, so coerce targets on both methods too. requestSubmit still
+  // fires submit, so arm the form first and let the bubble listener see onsubmit mutations.
   try {
     for (const method of ["submit", "requestSubmit"]) {
       const native = HTMLFormElement.prototype[method];
       HTMLFormElement.prototype[method] = function (...args) {
-        coerceBaseTargets();
-        if (!isSameTabTarget(this.getAttribute("target"))) {
-          this.setAttribute("target", "_self");
-        }
-        const submitter = args[0];
-        if (submitter && typeof submitter.getAttribute === "function" && !isSameTabTarget(submitter.getAttribute("formtarget"))) {
-          submitter.setAttribute("formtarget", "_self");
-        }
+        if (method === "requestSubmit") armForm(this);
+        coerceSubmissionTarget(this, args[0]);
         return native.apply(this, args);
       };
     }
