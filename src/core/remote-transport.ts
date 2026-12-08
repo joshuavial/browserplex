@@ -294,6 +294,12 @@ export async function startOwnedLoopbackForward(
     throw error;
   }
 
+  if (owned.exited) {
+    throw new Error(
+      `owned ssh forward exited before it was connected (${owned.detail() || "no status"})`,
+    );
+  }
+
   return {
     pid,
     localHost: "127.0.0.1",
