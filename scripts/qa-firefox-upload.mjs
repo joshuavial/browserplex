@@ -347,6 +347,12 @@ const READ_STATE = `(async () => {
   };
 })()`;
 
+export function ownedCliGuardSource(clientUrl) {
+  return 'import { DaemonClient } from ' + JSON.stringify(clientUrl) +
+    ';\nDaemonClient.prototype.connect = async function () { ' +
+    'if (!await this.connectExisting()) throw new Error("Owned QA bridge unavailable"); };\n';
+}
+
 async function loadModules(files) {
   process.env.HOME = homeDir;
   process.env.TMPDIR = tmpDir;
@@ -821,11 +827,8 @@ async function run() {
   await loadModules(files);
   // A missing/closing test bridge must never trigger the CLI's production-daemon fallback.
   cliGuard = owned(path.join(tmpDir, 'owned-cli-connection.mjs'));
-  await writeFile(cliGuard,
-    'import { DaemonClient } from ' +
-    JSON.stringify(pathToFileURL(path.join(ROOT, 'dist/daemon/client.js')).href) +
-    ';\nDaemonClient.prototype.connect = async function () { ' +
-    'if (!await this.connectExisting()) throw new Error("Owned QA bridge unavailable"); };\n');
+  await writeFile(cliGuard, ownedCliGuardSource(
+    pathToFileURL(path.join(ROOT, 'dist/daemon/client.js')).href));
   await startBridge();
   const pageUrl = await startHttp();
 
