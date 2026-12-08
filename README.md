@@ -115,6 +115,7 @@ the Electron **main** process (the script body receives the Electron module as `
 | `real-chrome` | Stock Google Chrome (CDP) | Attach to your running Google Chrome (`127.0.0.1` CDP via `DevToolsActivePort`) with existing profile & logins |
 | `real-safari` | safaridriver (Safari) | Isolated Safari automation window over loopback WebDriver. Not your personal profile |
 | `remote-edge` | Edge CDP over an owned SSH forward | Explicit host, ports, and SSH executable. Does not attach local Chrome, read a profile, or start Edge |
+| `remote-chrome` | Chrome CDP over an owned SSH forward | Same four flags as `remote-edge`. Not `real-chrome`. Does not read a profile, `DevToolsActivePort`, or start Chrome |
 
 ### Driving Electron apps
 
@@ -263,6 +264,20 @@ Safety, focus, and lifecycle guarantees (see [`docs/real-chrome.md`](docs/real-c
 bp session create edge --browser remote-edge \
   --ssh-path /path/to/ssh \
   --transport-host edge-host \
+  --remote-port 9222 \
+  --local-port 9333
+```
+
+Destroy closes only the targets this session opened and the forward it started.
+
+### Remote Chrome (`remote-chrome`)
+
+`bp session create <name> --browser remote-chrome` opens an owned SSH local forward and attaches through it to Chrome CDP that is already listening on the remote machine's `127.0.0.1`. It is not `real-chrome`. It requires `--ssh-path`, `--transport-host`, `--remote-port`, and `--local-port`. It does not start Chrome, read a profile or `DevToolsActivePort`, or attach to the Chrome on this Mac. A `Browser` label from `/json/version` is reported when it is a single-line string, and that label is not proof of Windows. `BatchMode=yes` only refuses prompts. A mock test is not Windows acceptance. See [`docs/windows-transport.md`](docs/windows-transport.md).
+
+```bash
+bp session create chrome --browser remote-chrome \
+  --ssh-path /path/to/ssh \
+  --transport-host chrome-host \
   --remote-port 9222 \
   --local-port 9333
 ```
