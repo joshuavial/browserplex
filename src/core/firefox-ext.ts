@@ -26,7 +26,7 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const LINK_WAIT_MS = 5_000;
 const DISCONNECTED = "Firefox extension disconnected (bp control was turned off, or Firefox quit)";
 
-export type FirefoxExtSession = Omit<RealFirefoxSession, "kind" | "wsUrl" | "sessionId" | "send"> & {
+export type FirefoxExtSession = Omit<RealFirefoxSession, "kind" | "wsUrl" | "sessionId" | "send" | "upload"> & {
   kind: "firefox-ext";
 };
 

@@ -108,6 +108,7 @@ export interface RealFirefoxSession {
   click(selector: string, refMap: RefMap, timeoutMs?: number): Promise<void>;
   type(selector: string, text: string, submit: boolean, refMap: RefMap, timeoutMs?: number): Promise<void>;
   fillForm(fields: Array<{ selector: string; value: string }>, refMap: RefMap, timeoutMs?: number): Promise<void>;
+  upload(selector: string, files: string[], refMap: RefMap, timeoutMs?: number): Promise<void>;
   pressKey(key: string): Promise<void>;
   hover(selector: string, refMap: RefMap, timeoutMs?: number): Promise<void>;
   scroll(options?: RealFirefoxScrollOptions): Promise<{ deltaX: number; deltaY: number; scrollX: number; scrollY: number }>;
@@ -1310,6 +1311,41 @@ export const IN_PAGE_WAIT_FN = `(spec, desired) => {
             return false;
           }`;
 
+/**
+ * Returns the matched node itself so BiDi can hand back a sharedId.
+ * `callInPage` deserializes nodes and drops that id, which `input.setFiles` requires.
+ * CSS file inputs are often hidden; `findByRefOrSelector` falls back to the first match.
+ */
+const FILE_INPUT_NODE_FN = `(spec) => {
+  ${IN_PAGE_ARIA_HELPERS}
+  const found = findByRefOrSelector(spec);
+  return found.element;
+}`;
+
+function nodeSharedId(res: Record<string, unknown>, selector: string): string | undefined {
+  if (res.type === "exception") {
+    const details = res.exceptionDetails as { text?: string } | undefined;
+    throw new Error(details?.text ?? "In-page script threw an exception");
+  }
+  if (res.type !== "success") {
+    throw new Error(`Firefox script.callFunction failed while resolving "${selector}"`);
+  }
+  const remote = res.result;
+  if (!remote || typeof remote !== "object") {
+    throw new Error(`Firefox did not return a node reference for "${selector}" (got empty)`);
+  }
+  const node = remote as { type?: unknown; sharedId?: unknown };
+  if (node.type === "null" || node.type === "undefined") return undefined;
+  if (node.type === "node") {
+    if (typeof node.sharedId !== "string" || node.sharedId.length === 0) {
+      throw new Error(`Firefox did not return a shared node id for "${selector}"`);
+    }
+    return node.sharedId;
+  }
+  const got = typeof node.type === "string" ? node.type : "empty";
+  throw new Error(`Firefox did not return a node reference for "${selector}" (got ${got})`);
+}
+
 export interface TargetSpec {
   kind: "ref" | "css";
   selector: string;
@@ -2332,6 +2368,49 @@ export async function connectRealFirefox(
       for (const field of fields) {
         await typeInContext(ctx, field.selector, field.value, false, refMap, timeoutMs);
       }
+    },
+
+    async upload(selector: string, files: string[], refMap: RefMap, timeoutMs = 5_000): Promise<void> {
+      // Pin ctx before any await so a concurrent tab switch cannot retarget setFiles.
+      const ctx = activeContext;
+      const spec = resolveTargetSpec(selector, refMap, ctx);
+      const deadline = Date.now() + timeoutMs;
+      let sharedId: string | undefined;
+
+      while (Date.now() <= deadline) {
+        const remaining = Math.max(1, deadline - Date.now());
+        const res = await send(
+          "script.callFunction",
+          {
+            functionDeclaration: FILE_INPUT_NODE_FN,
+            arguments: [toBidiLocalValue(spec)],
+            target: { context: ctx },
+            awaitPromise: true,
+            resultOwnership: "none",
+          },
+          remaining,
+        );
+        sharedId = nodeSharedId(res, selector);
+        if (sharedId) break;
+        if (Date.now() + 100 > deadline) break;
+        await sleep(100);
+      }
+
+      if (!sharedId) {
+        throw new Error(
+          `Timeout waiting for file input "${selector}". The element may not exist or may be slow to appear.`,
+        );
+      }
+
+      await send(
+        "input.setFiles",
+        {
+          context: ctx,
+          element: { sharedId },
+          files: files.map((file) => path.resolve(file)),
+        },
+        Math.max(1, timeoutMs),
+      );
     },
 
     async pressKey(key: string): Promise<void> {
