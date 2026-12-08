@@ -84,6 +84,7 @@ When reading an infinite-scroll page in `real-firefox`, use one of two approache
 - `bp eval <script>` (supports async promises and structured BiDi value deserialization)
 - `bp click <selector>`, `bp type <selector> <text> [--submit]`, `bp press <key>`, `bp hover <selector>`, `bp fill` (all via BiDi `input.performActions`)
 - `bp scroll [down|up|left|right] [--amount <px>] [--dx <px>] [--dy <px>] [--selector <sel>]` (uses BiDi `input.performActions` `wheel` only; requires the target tab to be the active tab in its window, otherwise raises an explicit background-tab error suggesting `bp eval "window.scrollBy(...)"`)
+- `bp upload <selector> --file /absolute/path [--file /another/path]` (BiDi `input.setFiles`; selects files on the input without opening an OS picker or activating the tab)
 - `bp wait [selector] [--state attached|detached|visible|hidden]`
 - `bp screenshot [-o <path>] [--full-page]`
 - `bp console [--clear]`, `bp network [--clear]` (scoped strictly to `bp`-owned tabs; user tabs are never recorded)
@@ -94,13 +95,71 @@ When reading an infinite-scroll page in `real-firefox`, use one of two approache
 - `bp storage save` / `bp storage load` — disabled so cookies, storage state, and credentials from the user's real Firefox profile are never exported or overwritten.
 - `bp drag` (`browser_drag`)
 - `bp select` (`browser_select_option`)
-- `bp upload` (`browser_file_upload`)
 - `bp dialog` (`browser_handle_dialog`)
 - `bp resize` (`browser_resize`) — refuses to resize the user's Firefox window/viewport.
 - `bp emulate-media` (`browser_emulate_media`)
 - `bp download list` / `bp download save` (`browser_downloads`, `browser_save_download`)
 - `bp electron-eval` (`electron_evaluate`)
 - `--frame` iframe selector chains on interaction/snapshot commands
+
+## File selection and background UI
+
+For a real-firefox session, the existing upload command selects local files on an HTML file
+input. Use absolute paths and repeat --file for multiple files on an input with multiple enabled:
+
+```sh
+bp upload 'input[type=file]' --file /absolute/path/photo.png --session myfirefox --json
+```
+
+The [BiDi input.setFiles protocol](https://w3c.github.io/webdriver-bidi/#command-input-setFiles)
+takes the context, a shared element reference and file paths. CSS selectors can target hidden
+file inputs; no click on the input or OS file chooser is needed. Snapshot refs must belong to the
+current tab. The command does not submit a form, confirm a crop, or publish anything. It is for
+real-firefox; firefox-ext continues to reject upload rather than implying it has this capability.
+Iframe --frame chains remain unsupported for real-firefox.
+
+A selected file is only one step in a site's workflow. Background tabs expose document.hidden
+and browsers commonly suspend animation-frame callbacks or throttle timers, as described in
+[Mozilla's Page Visibility guide](https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API).
+Sites can defer canvas previews, crop dialogs and other controls while the tab is hidden. In
+particular, treat X's photo cropper as a background-UI limitation: successful file selection does
+not establish that the cropper rendered, a crop was accepted, or an X upload/post succeeded.
+This change does not verify X's current UI and does not interact with X. Its real-browser evidence
+uses only an owned loopback file-input page and synthetic files.
+
+Browserplex does not activate the tab or window to force these controls to render. Inspect the
+file list and relevant DOM state to report what actually happened. If a site's next step requires
+visible UI, stop at that boundary and arrange a separately authorized human foreground action.
+Do not keep retrying a publish/crop action or switch a personal Firefox into robot mode as a
+workaround.
+
+## Owned upload QA
+
+After building this worktree, `node scripts/qa-firefox-upload.mjs` checks synthetic file selection
+on an owned loopback page through the real CLI, an owned Unix test bridge and shared actions.
+It uses a new headless profile and private HOME/runtime; no production daemon/reaper, personal
+profile, OS file picker, external site, crop confirmation or post. Its header lists exact effects
+and owned cleanup. All child exits and temporary cleanup must succeed before it reports a pass.
+A test-only CLI connection guard refuses unavailable bridges instead of auto-starting a daemon.
+
+The macOS fixture currently refuses any installed build other than Firefox 161.0.1, source stamp
+7a5e357cc05ed44e67d9b67ab2b68a53af1df835, verified from public application/platform metadata.
+Updating Firefox requires rechecking this startup boundary before updating the QA binding.
+Before startup, its private user.js disables OS client certificates and enterprise-root import,
+uses NSS without a certificate database, and disables password storage, address/card autofill
+and app updates. A fresh HOME alone is insufficient for OS certificate-store isolation.
+
+Primary source for that release:
+[preference definitions](https://github.com/mozilla-firefox/firefox/blob/FIREFOX_161_0_1_RELEASE/modules/libpref/init/StaticPrefList.yaml)
+and [NSS startup branches](https://github.com/mozilla-firefox/firefox/blob/FIREFOX_161_0_1_RELEASE/security/manager/ssl/nsNSSComponent.cpp)
+gate OS client-certificate loading and enterprise-root import, and pass nocertdb into NSS initialization.
+[OSKeyStore](https://github.com/mozilla-firefox/firefox/blob/FIREFOX_161_0_1_RELEASE/security/manager/ssl/OSKeyStore.cpp)
+constructs the backend without a secret operation;
+[KeychainSecret](https://github.com/mozilla-firefox/firefox/blob/FIREFOX_161_0_1_RELEASE/security/manager/ssl/KeychainSecret.cpp)
+has an empty constructor and performs native access in its explicit secret methods.
+The fixture does not call those methods or exercise credential consumers. These source boundaries
+must receive an author-distinct safety PASS before the first fixture launch; they do not license
+personal-browser or Keychain access.
 
 ## Testing
 

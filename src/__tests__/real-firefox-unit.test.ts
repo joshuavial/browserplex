@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { chmod, mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import vm from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { decodeFrame, encodeFrame } from "../core/tauri.js";
 import {
@@ -19,6 +20,7 @@ import {
   resolveDefaultProfileFromIni,
   resolveLsofBinary,
   validateLoopbackWsUrl,
+  type RealFirefoxSession,
 } from "../core/real-firefox.js";
 import { findOrphans, listProcesses, updateLedger } from "../core/reaper.js";
 import { sessionManager } from "../core/sessions.js";
@@ -33,6 +35,50 @@ interface RecordedBidiCommand {
   params: Record<string, unknown>;
 }
 
+const UPLOAD_NODE_RETURN = "return found.element";
+const UPLOAD_SHARED_ID = "shared-file-input";
+
+function isUploadProbe(cmd: RecordedBidiCommand): boolean {
+  return cmd.method === "script.callFunction" && String(cmd.params.functionDeclaration).includes(UPLOAD_NODE_RETURN);
+}
+
+function requireRealFirefox(name: string): RealFirefoxSession {
+  const rf = sessionManager.getOrThrow(name).realFirefox;
+  if (!rf || rf.kind !== "real-firefox") {
+    throw new Error(`expected real-firefox session ${name}`);
+  }
+  return rf;
+}
+
+function hiddenFileInputFromProbe(source: string): { marker: string } | null {
+  const file = {
+    nodeType: 1,
+    hidden: false,
+    tagName: "INPUT",
+    marker: "hidden-file",
+    getAttribute(name: string) {
+      return name === "type" ? "file" : null;
+    },
+    getBoundingClientRect() {
+      return { width: 0, height: 0, top: 0, left: 0, bottom: 0, right: 0 };
+    },
+    parentElement: null,
+  };
+  return vm.runInNewContext(`(${source})(spec)`, {
+    spec: { kind: "css", selector: "input[type=file]" },
+    document: {
+      querySelectorAll(selector: string) {
+        return selector === "input[type=file]" ? [file] : [];
+      },
+    },
+    window: {
+      getComputedStyle() {
+        return { display: "none", visibility: "visible", opacity: "0" };
+      },
+    },
+  }) as { marker: string } | null;
+}
+
 /**
  * Minimal loopback RFC 6455 WebSocket server speaking WebDriver BiDi for unit tests.
  */
@@ -42,8 +88,10 @@ async function startFakeBidiServer(options?: {
   delayCreateTabNumber?: number;
   delaySubscribeContext?: string;
   onCommand?: (cmd: RecordedBidiCommand) => Record<string, unknown> | undefined;
+  holdCommand?: (cmd: RecordedBidiCommand) => boolean;
 }) {
   const recorded: RecordedBidiCommand[] = [];
+  const held: Array<{ conn: Socket; cmd: RecordedBidiCommand }> = [];
   const sockets = new Set<Socket>();
   const tabs: Array<{ context: string; url: string; background?: boolean }> = (
     options?.initialTabs ?? [{ context: "user-tab-1", url: "https://x.com/home" }]
@@ -110,6 +158,11 @@ async function startFakeBidiServer(options?: {
           if (!frame.text) continue;
           const cmd = JSON.parse(frame.text) as RecordedBidiCommand;
           recorded.push(cmd);
+
+          if (options?.holdCommand?.(cmd)) {
+            held.push({ conn, cmd });
+            continue;
+          }
 
           const custom = options?.onCommand?.(cmd);
           if (custom) {
@@ -228,6 +281,9 @@ async function startFakeBidiServer(options?: {
             case "input.releaseActions":
               reply({});
               break;
+            case "input.setFiles":
+              reply({});
+              break;
             case "script.evaluate": {
               const expr = String(cmd.params.expression);
               if (expr === "throw new Error('boom')") {
@@ -321,6 +377,16 @@ async function startFakeBidiServer(options?: {
                 reply({ type: "success", result: { type: "string", value: "complete" } });
               } else if (fn.includes("desired ===")) {
                 reply({ type: "success", result: { type: "boolean", value: true } });
+              } else if (fn.includes(UPLOAD_NODE_RETURN)) {
+                reply({
+                  type: "success",
+                  result: {
+                    type: "node",
+                    sharedId: UPLOAD_SHARED_ID,
+                    value: { nodeType: 1, localName: "input" },
+                  },
+                  realm: "realm-1",
+                });
               } else {
                 reply({
                   type: "success",
@@ -361,6 +427,11 @@ async function startFakeBidiServer(options?: {
     wsUrl: `ws://127.0.0.1:${port}/session`,
     recorded,
     tabs,
+    releaseHeld(build: (cmd: RecordedBidiCommand) => Record<string, unknown>) {
+      const item = held.shift();
+      if (!item) throw new Error("no held BiDi command");
+      if (!item.conn.destroyed) item.conn.write(encodeFrame(JSON.stringify(build(item.cmd))));
+    },
     broadcast,
     delayedCreateArrived,
     releaseDelayedCreate: () => releaseDelayedCreate?.(),
@@ -1383,9 +1454,15 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
     await expect(actions.browserSelectOption({ session: "rf", selector: "select", value: "1" })).rejects.toThrow(
       /browser_select_option is not supported for real-firefox sessions/,
     );
-    await expect(actions.browserFileUpload({ session: "rf", selector: "#f", files: ["/tmp/a"] })).rejects.toThrow(
-      /browser_file_upload is not supported for real-firefox sessions/,
-    );
+    const uploadAt = srv.recorded.length;
+    const uploaded = await actions.browserFileUpload({ session: "rf", selector: "#f", files: ["/tmp/a"] });
+    expect(uploaded.text).toBe("Uploaded 1 file(s) to '#f'");
+    const uploadCmds = srv.recorded.slice(uploadAt);
+    expect(uploadCmds.map((c) => c.method)).toEqual(["script.callFunction", "input.setFiles"]);
+    expect(uploadCmds[1].params).toMatchObject({
+      element: { sharedId: UPLOAD_SHARED_ID },
+      files: [resolve("/tmp/a")],
+    });
     await expect(actions.browserHandleDialog({ session: "rf", action: "accept" })).rejects.toThrow(
       /browser_handle_dialog is not supported for real-firefox sessions/,
     );
@@ -1433,5 +1510,229 @@ describe("real-firefox unit tests (loopback, discovery, relaunch guard, BiDi map
       { type: "keyUp", value: "\uE004" },
       { type: "keyUp", value: "\uE008" },
     ]);
+  });
+
+  function bpContext(tabs: Array<{ context: string }>): string {
+    const ctx = tabs.find((t) => t.context.startsWith("bp-tab-"))?.context;
+    if (!ctx) throw new Error("bp tab was not created");
+    return ctx;
+  }
+
+  it("sets files on a hidden input via input.setFiles using the shared node and absolute paths", async () => {
+    const srv = await startFakeBidiServer({
+      initialTabs: [{ context: "jv-tab-1", url: "https://x.com/home" }],
+    });
+    fakeServers.push(srv);
+    await actions.sessionCreate({ name: "rf-upload", type: "real-firefox", wsUrl: srv.wsUrl });
+    const rf = requireRealFirefox("rf-upload");
+    const bpCtx = bpContext(srv.tabs);
+    const files = ["rel/notes.txt", "/tmp/bp-already-abs.txt", "~/not-expanded.txt"];
+
+    const start = srv.recorded.length;
+    await rf.upload("input[type=file]", files, {});
+    const during = srv.recorded.slice(start);
+
+    expect(during.map((c) => c.method)).toEqual(["script.callFunction", "input.setFiles"]);
+    const probe = during[0];
+    expect(probe.params.target).toEqual({ context: bpCtx });
+    expect(probe.params.awaitPromise).toBe(true);
+    expect(probe.params.resultOwnership).toBe("none");
+    expect(JSON.stringify(probe.params.arguments)).toContain("input[type=file]");
+    expect(JSON.stringify(probe.params.arguments)).toContain('"css"');
+    const fn = String(probe.params.functionDeclaration);
+    expect(fn).toContain(UPLOAD_NODE_RETURN);
+    expect(fn).not.toContain(".click(");
+    expect(fn).not.toContain("DataTransfer");
+    expect(fn).not.toContain("scrollIntoView");
+    expect(hiddenFileInputFromProbe(fn)).toMatchObject({ marker: "hidden-file" });
+    expect(during[1].params).toEqual({
+      context: bpCtx,
+      element: { sharedId: UPLOAD_SHARED_ID },
+      files: files.map((file) => resolve(file)),
+    });
+    expect(during[1].params.context).not.toBe("jv-tab-1");
+  });
+
+  it("resolves a same-context snapshot ref and rejects a stale ref before any file command", async () => {
+    const srv = await startFakeBidiServer({
+      initialTabs: [{ context: "jv-tab-1", url: "https://x.com/home" }],
+    });
+    fakeServers.push(srv);
+    await actions.sessionCreate({ name: "rf-upload-ref", type: "real-firefox", wsUrl: srv.wsUrl });
+    const rf = requireRealFirefox("rf-upload-ref");
+    const bpCtx = bpContext(srv.tabs);
+
+    const start = srv.recorded.length;
+    await rf.upload("@e4", ["/tmp/resume.pdf"], {
+      e4: { role: "textbox", name: "Resume", nth: 1, context: bpCtx },
+    });
+    const during = srv.recorded.slice(start);
+    expect(during.map((c) => c.method)).toEqual(["script.callFunction", "input.setFiles"]);
+    const args = JSON.stringify(during[0].params.arguments);
+    expect(args).toContain('"ref"');
+    expect(args).toContain("@e4");
+    expect(args).toContain("textbox");
+    expect(args).toContain("Resume");
+    expect(args).toContain('"nth"');
+    expect(during[0].params.target).toEqual({ context: bpCtx });
+    expect(during[1].params).toEqual({
+      context: bpCtx,
+      element: { sharedId: UPLOAD_SHARED_ID },
+      files: [resolve("/tmp/resume.pdf")],
+    });
+
+    const beforeStale = srv.recorded.length;
+    await expect(
+      rf.upload("@e8", ["/tmp/a.txt"], {
+        e8: { role: "textbox", name: "Resume", context: "jv-tab-1" },
+      }),
+    ).rejects.toThrow("Ref '@e8' was captured on a different tab. Run browser_snapshot on the current tab first.");
+    await expect(rf.upload("@e404", ["/tmp/a.txt"], {})).rejects.toThrow(
+      "Ref '@e404' not found. Run browser_snapshot first to get current refs.",
+    );
+    expect(srv.recorded.length).toBe(beforeStale);
+  });
+
+  it("clears a file input when input.setFiles is given an empty list", async () => {
+    const srv = await startFakeBidiServer();
+    fakeServers.push(srv);
+    await actions.sessionCreate({ name: "rf-upload-clear", type: "real-firefox", wsUrl: srv.wsUrl });
+    const rf = requireRealFirefox("rf-upload-clear");
+    const bpCtx = bpContext(srv.tabs);
+
+    const start = srv.recorded.length;
+    await rf.upload("input[type=file]", [], {});
+    const during = srv.recorded.slice(start);
+    expect(during.map((c) => c.method)).toEqual(["script.callFunction", "input.setFiles"]);
+    expect(during[1].params).toEqual({
+      context: bpCtx,
+      element: { sharedId: UPLOAD_SHARED_ID },
+      files: [],
+    });
+  });
+
+  it("propagates BiDi file-input errors and in-page exceptions without rewriting them", async () => {
+    let mode: "set-files" | "probe" = "set-files";
+    const srv = await startFakeBidiServer({
+      onCommand(cmd) {
+        if (cmd.method === "input.setFiles" && mode === "set-files") {
+          return {
+            type: "error",
+            id: cmd.id,
+            error: "unable to set file input",
+            message: "Element is not a file input",
+          };
+        }
+        if (isUploadProbe(cmd) && mode === "probe") {
+          return {
+            type: "success",
+            id: cmd.id,
+            result: {
+              type: "exception",
+              exceptionDetails: { text: "Error: realm gone" },
+              realm: "realm-1",
+            },
+          };
+        }
+        return undefined;
+      },
+    });
+    fakeServers.push(srv);
+    await actions.sessionCreate({ name: "rf-upload-err", type: "real-firefox", wsUrl: srv.wsUrl });
+    const rf = requireRealFirefox("rf-upload-err");
+
+    await expect(rf.upload("input[type=file]", ["rel-missing.txt"], {})).rejects.toThrow(
+      "unable to set file input: Element is not a file input",
+    );
+    const setCmds = srv.recorded.filter((c) => c.method === "input.setFiles");
+    expect(setCmds).toHaveLength(1);
+    expect(setCmds[0].params.files).toEqual([resolve("rel-missing.txt")]);
+    expect(setCmds[0].params.element).toEqual({ sharedId: UPLOAD_SHARED_ID });
+
+    mode = "probe";
+    const before = srv.recorded.length;
+    await expect(rf.upload("input[type=file]", ["/tmp/a.txt"], {}, 1_000)).rejects.toThrow("Error: realm gone");
+    const during = srv.recorded.slice(before);
+    expect(during.filter(isUploadProbe)).toHaveLength(1);
+    expect(during.some((c) => c.method === "input.setFiles")).toBe(false);
+  });
+
+  it("polls a missing file input until timeout and does not call input.setFiles", async () => {
+    const srv = await startFakeBidiServer({
+      onCommand(cmd) {
+        if (!isUploadProbe(cmd)) return undefined;
+        return {
+          type: "success",
+          id: cmd.id,
+          result: { type: "success", result: { type: "null" }, realm: "realm-1" },
+        };
+      },
+    });
+    fakeServers.push(srv);
+    await actions.sessionCreate({ name: "rf-upload-miss", type: "real-firefox", wsUrl: srv.wsUrl });
+    const rf = requireRealFirefox("rf-upload-miss");
+
+    const started = Date.now();
+    await expect(rf.upload("input[type=file]", ["/tmp/a.txt"], {}, 350)).rejects.toThrow(
+      'Timeout waiting for file input "input[type=file]". The element may not exist or may be slow to appear.',
+    );
+    expect(Date.now() - started).toBeGreaterThanOrEqual(150);
+    expect(srv.recorded.some((c) => c.method === "input.setFiles")).toBe(false);
+    expect(srv.recorded.filter(isUploadProbe).length).toBeGreaterThan(0);
+  });
+
+  it("pins input.setFiles to the context captured at upload start across a tab switch", async () => {
+    let heldOnce = false;
+    const srv = await startFakeBidiServer({
+      initialTabs: [{ context: "jv-tab-1", url: "https://x.com/home" }],
+      holdCommand(cmd) {
+        if (heldOnce || !isUploadProbe(cmd)) return false;
+        heldOnce = true;
+        return true;
+      },
+    });
+    fakeServers.push(srv);
+    await actions.sessionCreate({ name: "rf-upload-pin", type: "real-firefox", wsUrl: srv.wsUrl });
+    const rf = requireRealFirefox("rf-upload-pin");
+    const bpCtx = bpContext(srv.tabs);
+
+    const uploadP = rf.upload("input[type=file]", ["/tmp/pin.txt"], {}).then(
+      () => "ok" as const,
+      (err: unknown) => err,
+    );
+    const waitUntil = Date.now() + 2_000;
+    while (!srv.recorded.some(isUploadProbe) && Date.now() < waitUntil) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(srv.recorded.some(isUploadProbe)).toBe(true);
+
+    await actions.browserTabs({ session: "rf-upload-pin", action: "switch", index: 0 });
+    expect(rf.currentContext()).toBe("jv-tab-1");
+    expect(srv.recorded.some((c) => c.method === "input.setFiles")).toBe(false);
+
+    srv.releaseHeld((cmd) => ({
+      type: "success",
+      id: cmd.id,
+      result: {
+        type: "success",
+        result: {
+          type: "node",
+          sharedId: "shared-pinned",
+          value: { nodeType: 1, localName: "input" },
+        },
+        realm: "realm-1",
+      },
+    }));
+
+    expect(await uploadP).toBe("ok");
+    const setCmd = srv.recorded.find((c) => c.method === "input.setFiles");
+    expect(setCmd?.params).toEqual({
+      context: bpCtx,
+      element: { sharedId: "shared-pinned" },
+      files: [resolve("/tmp/pin.txt")],
+    });
+    expect(rf.currentContext()).toBe("jv-tab-1");
+    expect(srv.recorded.some((c) => c.method === "browsingContext.activate")).toBe(false);
+    expect(srv.recorded.some((c) => c.method === "input.performActions")).toBe(false);
   });
 });

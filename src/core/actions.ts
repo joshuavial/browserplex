@@ -820,11 +820,16 @@ export async function browserFileUpload(args: {
   frame?: string | string[];
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  requirePageBacked(s, "browser_file_upload");
   const t = args.timeout ?? 5000;
   const frame = normalizeFrame(args.frame);
-  const locator = getLocator(s, args.selector, frame);
-  await withFriendlyError(args.selector, () => locator.setInputFiles(args.files, { timeout: t }));
+  if (s.type === "real-firefox" && s.realFirefox?.kind === "real-firefox") {
+    rejectRealFirefoxFrame(frame);
+    await s.realFirefox.upload(args.selector, args.files, s.refMap, t);
+  } else {
+    requirePageBacked(s, "browser_file_upload");
+    const locator = getLocator(s, args.selector, frame);
+    await withFriendlyError(args.selector, () => locator.setInputFiles(args.files, { timeout: t }));
+  }
   return { text: `Uploaded ${args.files.length} file(s) to '${args.selector}'` };
 }
 
