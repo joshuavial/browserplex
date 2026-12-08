@@ -36,7 +36,7 @@ bp session create edge --browser remote-edge \
   --local-port 9333
 ```
 
-All four transport flags are required. There is no default SSH binary. The module fetches only `http://127.0.0.1:<localPort>/json/version` and refuses redirects. The advertised WebSocket must already be `ws://127.0.0.1:<remotePort>/...` with no user info. Its path is then rewritten to `ws://127.0.0.1:<localPort>/...` and passed to the existing Chrome CDP proxy as an explicit URL. A non-2xx response is a failure. This does not start Edge, attach to local Chrome, or send `Browser.close`.
+All four transport flags are required. There is no default SSH binary. The module fetches only `http://127.0.0.1:<localPort>/json/version` and refuses redirects. The advertised WebSocket must already be `ws://127.0.0.1:<remotePort>/...` with no user info. An omitted port is port 80, because that is the default for `ws://`. Its path is then rewritten to `ws://127.0.0.1:<localPort>/...` and passed to the existing Chrome CDP proxy as an explicit URL. A non-2xx response is a failure. This does not start Edge, attach to local Chrome, or send `Browser.close`.
 
 Destroy closes the targets this session opened, then the forward it started. The daemon reaper does not ledger that forward pid. `BatchMode=yes` still only refuses prompts.
 

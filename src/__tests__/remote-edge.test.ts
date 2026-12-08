@@ -347,4 +347,63 @@ describe("remote-edge session", () => {
     expect(protectedRemoteEdgePids.has(ownedPid)).toBe(false);
     expect(pidAlive(ownedPid)).toBe(false);
   });
+
+  it("treats an advertised ws port of 80 as the remote port and rewrites the local port", async () => {
+    const localPort = await freePort();
+    const bin = await fixture();
+    const closed = { chrome: false, browser: false };
+    let seen = "";
+    const session = await connectRemoteEdge({
+      sshPath: bin.sshPath,
+      host: "edge-host",
+      remotePort: 80,
+      localPort,
+      startupTimeoutMs: 2000,
+      extraEnv: { FAKE_SSH_PID_OUT: bin.pidOut },
+      fetchJsonVersion: async () => ({
+        status: 200,
+        body: JSON.stringify({
+          webSocketDebuggerUrl: "ws://127.0.0.1:80/devtools/browser/edge-test",
+        }),
+      }),
+      connectChrome: async (wsUrl) => {
+        seen = wsUrl;
+        return stubChrome(wsUrl, closed);
+      },
+    });
+    const ownedPid = Number(await readFile(bin.pidOut, "utf8"));
+    expect(seen).toBe(`ws://127.0.0.1:${localPort}/devtools/browser/edge-test`);
+    expect(session.localWsUrl).toBe(seen);
+    await session.close();
+    expect(closed.chrome).toBe(true);
+    expect(closed.browser).toBe(false);
+    expect(protectedRemoteEdgePids.has(ownedPid)).toBe(false);
+    expect(pidAlive(ownedPid)).toBe(false);
+  });
+
+  it("rejects an omitted websocket port when the remote port is not 80", async () => {
+    const localPort = await freePort();
+    const remotePort = await freePort();
+    const bin = await fixture();
+    let connected = false;
+    await expect(connectRemoteEdge({
+      sshPath: bin.sshPath,
+      host: "edge-host",
+      remotePort,
+      localPort,
+      startupTimeoutMs: 2000,
+      extraEnv: { FAKE_SSH_PID_OUT: bin.pidOut },
+      fetchJsonVersion: async () => ({
+        status: 200,
+        body: JSON.stringify({
+          webSocketDebuggerUrl: "ws://127.0.0.1/devtools/browser/nope",
+        }),
+      }),
+      connectChrome: async () => { connected = true; throw new Error("must not connect"); },
+    })).rejects.toThrow(/advertised port '80'/);
+    const ownedPid = Number(await readFile(bin.pidOut, "utf8"));
+    expect(connected).toBe(false);
+    expect(protectedRemoteEdgePids.has(ownedPid)).toBe(false);
+    expect(pidAlive(ownedPid)).toBe(false);
+  });
 });

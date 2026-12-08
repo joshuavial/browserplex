@@ -33,6 +33,12 @@ export interface RemoteEdgeSession {
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
 
+/** WHATWG URL hides the default ws port, so `:80` and an omitted port both report `""`. */
+function wsPort(url: URL): number {
+  if (url.port.length > 0) return Number(url.port);
+  return url.protocol === "ws:" ? 80 : Number.NaN;
+}
+
 function debuggerUrl(body: string, localPort: number, remotePort: number): string {
   let parsed: { webSocketDebuggerUrl?: unknown };
   try {
@@ -57,9 +63,11 @@ function debuggerUrl(body: string, localPort: number, remotePort: number): strin
   if (advertised.username.length > 0 || advertised.password.length > 0) {
     throw new Error("remote-edge refuses a WebSocket URL that contains user info");
   }
-  if (Number(advertised.port) !== remotePort) {
+  const port = wsPort(advertised);
+  if (!Number.isInteger(port) || port !== remotePort) {
+    const shown = advertised.port.length > 0 ? advertised.port : (Number.isInteger(port) ? String(port) : "");
     throw new Error(
-      `remote-edge CDP endpoint advertised port '${advertised.port || ""}', not remote port ${remotePort}`,
+      `remote-edge CDP endpoint advertised port '${shown}', not remote port ${remotePort}`,
     );
   }
   if (!advertised.pathname || advertised.pathname === "/") {
