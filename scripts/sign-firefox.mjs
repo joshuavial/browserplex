@@ -2,13 +2,14 @@
 // and copies signed XPI(s) to dist/firefox-signed/<commit>. Removes temporary files on exit.
 // No browser, installation, keychain access, global tools, or permission changes.
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const WEB_EXT_VERSION = '8.10.0';
-const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const modulePath = realpathSync(fileURLToPath(import.meta.url));
+const projectRoot = path.resolve(path.dirname(modulePath), '..');
 const diagnostic = 'Firefox signing failed; signer diagnostics suppressed to protect credentials.';
 
 export async function signFirefox({ root = projectRoot } = {}) {
@@ -80,7 +81,11 @@ export async function signFirefox({ root = projectRoot } = {}) {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Node normally canonicalizes module URLs, while argv may retain /tmp or another symlink.
+// Canonicalize both sides; non-file argv from an importing eval/runner is not this entrypoint.
+let isMain = false;
+try { isMain = Boolean(process.argv[1] && realpathSync(process.argv[1]) === modulePath); } catch {}
+if (isMain) {
   // No pass-through flags: verbose/config/proxy/endpoint overrides are intentionally unavailable.
   if (process.argv.length !== 2) {
     process.stderr.write('Firefox signing accepts no command-line options.\n');

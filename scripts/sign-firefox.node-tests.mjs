@@ -3,10 +3,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { WEB_EXT_VERSION } from './sign-firefox.mjs';
 
 const moduleUrl = new URL('./sign-firefox.mjs', import.meta.url).href;
@@ -90,5 +91,36 @@ for (const mode of ['success', 'failure', 'signal', 'missing-artifact', 'credent
       assert.equal(existsSync(signed), ['success', 'web-ext-env'].includes(mode));
       assert.equal(readFileSync(path.join(root, 'dist/browserplex-firefox.xpi'), 'utf8'), 'old unsigned artifact');
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+// Actual Node entry resolution: aliases point only to the wrapper; no credentials are supplied,
+// so direct runs must fail before git/tool/network access. Remove only these temporary aliases.
+for (const mode of ['normal-path', 'file-symlink', 'directory-symlink', 'preserved-file-symlink', 'alias-options', 'module-import']) {
+  test(`signing entrypoint: ${mode}`, () => {
+    const scratch = mkdtempSync(path.join(tmpdir(), 'bp-sign-entry-test-'));
+    try {
+      const script = fileURLToPath(moduleUrl);
+      const fileAlias = path.join(scratch, 'entry.mjs');
+      const dirAlias = path.join(scratch, 'scripts');
+      symlinkSync(script, fileAlias, 'file');
+      symlinkSync(path.dirname(script), dirAlias, 'dir');
+      let args = [mode === 'normal-path' ? script : fileAlias];
+      if (mode === 'directory-symlink') args = [path.join(dirAlias, path.basename(script))];
+      if (mode === 'preserved-file-symlink') args.unshift('--preserve-symlinks-main');
+      if (mode === 'alias-options') args.push('--verbose');
+      if (mode === 'module-import') args = ['--input-type=module', '--eval',
+        `await import(${JSON.stringify(moduleUrl)}); process.stdout.write('import-only\\n');`,
+        path.join(scratch, 'nonexistent-entry')];
+      const result = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 10000,
+        env: { PATH: '/usr/bin:/bin', HOME: scratch, TMPDIR: scratch } });
+      assert.equal(result.error, undefined);
+      assert.equal(result.status, mode === 'module-import' ? 0 : 1);
+      assert.equal(result.stdout, mode === 'module-import' ? 'import-only\n' : '');
+      assert.equal(result.stderr, mode === 'module-import' ? '' : mode === 'alias-options'
+        ? 'Firefox signing accepts no command-line options.\n'
+        : 'Firefox signing failed; signer diagnostics suppressed to protect credentials.\n');
+      assert.deepEqual(readdirSync(scratch).sort(), ['entry.mjs', 'scripts']);
+    } finally { rmSync(scratch, { recursive: true, force: true }); }
   });
 }
