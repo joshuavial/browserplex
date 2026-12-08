@@ -39,7 +39,15 @@
       "name": "Optional Firefox signing tool"
     },
     {
+      "id": "github.com/joshuavial/browserplex:deployable:test:qa",
+      "remove": true
+    },
+    {
       "id": "github.com/joshuavial/browserplex:deployable:test:signing",
+      "remove": true
+    },
+    {
+      "id": "github.com/joshuavial/browserplex:deployable:test:signing:dependency",
       "remove": true
     }
   ],

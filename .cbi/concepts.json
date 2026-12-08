@@ -220,7 +220,7 @@
         {
           "id": "electron-fixture",
           "name": "Electron test fixture",
-          "summary": "Minimal visible test app and renderer marker used to validate Electron sessions; not a shipped product.",
+          "summary": "Provides a hidden Electron renderer fixture with throwaway profile data and prohibited macOS activation for automation integration tests.",
           "role": "app",
           "files": [
             "src/__tests__/fixtures/electron-app/index.html",
@@ -232,11 +232,13 @@
         {
           "id": "signing-tests",
           "name": "Offline signing verification",
-          "summary": "Uses fake signers and temporary Git repositories to verify diagnostic suppression, artifact checks and cleanup without contacting AMO.",
+          "summary": "Verifies signing with fake signers and the installed pinned dependency against a loopback mock, auditing argv, scoped ps, output and artifacts. Runs full repository QA with isolated state and headless or hidden test apps.",
           "role": "core",
           "files": [
             "scripts/sign-firefox.node-tests.mjs",
-            "scripts/check-signing-preparation.sh"
+            "scripts/check-signing-preparation.sh",
+            "scripts/qa-firefox-signing.mjs",
+            "scripts/qa-repository.mjs"
           ],
           "entry": false
         }
