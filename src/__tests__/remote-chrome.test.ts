@@ -200,6 +200,33 @@ describe("remote-chrome session", () => {
     }
   });
 
+  it("ignores a browser label that can rewrite a terminal", async () => {
+    for (const browser of ["Chrome\u2028second", "Chrome\u001b[2J"]) {
+      const localPort = await freePort();
+      const remotePort = await freePort();
+      const bin = await fixture();
+      const closed = { chrome: false, browser: false };
+      const session = await connectRemoteChrome({
+        sshPath: bin.sshPath,
+        host: "chrome-host",
+        remotePort,
+        localPort,
+        startupTimeoutMs: 2000,
+        extraEnv: { FAKE_SSH_PID_OUT: bin.pidOut },
+        fetchJsonVersion: async () => versionBody(remotePort, browser),
+        connectChrome: async (wsUrl) => stubChrome(wsUrl, closed),
+      });
+      expect(session.browserLabel).toBeUndefined();
+      expect(session.localWsUrl).toBe(`ws://127.0.0.1:${localPort}/devtools/browser/chrome-test`);
+      await session.close();
+      expect(closed.chrome).toBe(true);
+      expect(closed.browser).toBe(false);
+      const ownedPid = Number(await readFile(bin.pidOut, "utf8"));
+      expect(protectedRemoteEdgePids.has(ownedPid)).toBe(false);
+      expect(pidAlive(ownedPid)).toBe(false);
+    }
+  });
+
   it("drops the forward when the connector fails and does not keep a session", async () => {
     const localPort = await freePort();
     const remotePort = await freePort();

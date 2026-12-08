@@ -46,7 +46,8 @@ function wsPort(url: URL): number {
 function browserLabel(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const label = value.trim();
-  if (label.length === 0 || label.length > 200 || /[\r\n]/.test(label)) return undefined;
+  // The CLI prints this string raw. C0/C1 controls and Unicode line breaks can rewrite the terminal.
+  if (label.length === 0 || label.length > 200 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(label)) return undefined;
   return label;
 }
 
