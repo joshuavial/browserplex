@@ -1,0 +1,52 @@
+{
+  "deployables": [
+    {
+      "display_kind": "browser extension",
+      "entry_points": [
+        "firefox-ext/background.js"
+      ],
+      "id": "github.com/joshuavial/browserplex:deployable:Browserplex Firefox extension",
+      "name": "Browserplex Firefox extension"
+    },
+    {
+      "display_kind": "native messaging host",
+      "entry_points": [
+        "src/firefox-ext/host.ts"
+      ],
+      "id": "github.com/joshuavial/browserplex:deployable:Firefox native messaging host",
+      "name": "Firefox native messaging host"
+    },
+    {
+      "display_kind": "node daemon",
+      "entry_points": [
+        "src/daemon/server.ts"
+      ],
+      "id": "github.com/joshuavial/browserplex:deployable:bp daemon",
+      "name": "bp daemon"
+    },
+    {
+      "id": "github.com/joshuavial/browserplex:deployable:bp-electron-fixture",
+      "remove": true
+    },
+    {
+      "display_kind": "MCP server",
+      "id": "github.com/joshuavial/browserplex:deployable:browserplex",
+      "name": "browserplex MCP server"
+    },
+    {
+      "display_kind": "cli",
+      "id": "github.com/joshuavial/browserplex:deployable:sign:firefox",
+      "name": "Optional Firefox signing tool"
+    },
+    {
+      "id": "github.com/joshuavial/browserplex:deployable:test:signing",
+      "remove": true
+    }
+  ],
+  "packages": [
+    {
+      "id": "github.com/joshuavial/browserplex:package:bp-electron-fixture",
+      "remove": true
+    }
+  ]
+}

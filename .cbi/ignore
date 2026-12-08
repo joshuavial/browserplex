@@ -1,0 +1,25 @@
+# cbi ignore file, gitignore syntax, paths relative to the repo root.
+# Tracked files that match are left out of the model. Edit freely:
+# `cbi init` never overwrites this file, and `cbi scan` rescans when it changes.
+
+# Generated bundles. Directory names alone never exclude tracked source.
+*.min.js
+*.min.css
+
+# Private keys and cloud credentials
+id_rsa*
+*.pem
+*.key
+credentials.json
+*service-account*.json
+
+# Committed Python virtualenvs (a directory holding pyvenv.cfg)
+
+# Saved data artifacts, including files added after init
+# cbi: artifact rules preserve tracked source
+# cbi: end artifact rules
+
+# Files with minified-looking lines
+# Team mode. The committed judgement is not part of the map.
+/.cbi/
+/.gitattributes
