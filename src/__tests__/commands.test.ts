@@ -171,6 +171,32 @@ describe('parseCommand: headless/headed flags (gh #1)', () => {
       startupTimeoutMs: 45000,
     });
   });
+
+  it('parses remote-edge transport options on session create', () => {
+    const create = parseCommand([
+      'session',
+      'create',
+      'edge',
+      '--browser',
+      'remote-edge',
+      '--ssh-path',
+      '/tmp/fake-ssh',
+      '--transport-host',
+      'edge-host',
+      '--remote-port',
+      '9222',
+      '--local-port',
+      '9333',
+    ]);
+    expect(create.args).toMatchObject({
+      name: 'edge',
+      type: 'remote-edge',
+      sshPath: '/tmp/fake-ssh',
+      transportHost: 'edge-host',
+      remotePort: 9222,
+      localPort: 9333,
+    });
+  });
 });
 
 describe('parseCommand: default browser', () => {

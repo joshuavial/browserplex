@@ -114,6 +114,7 @@ the Electron **main** process (the script body receives the Electron module as `
 | `real-firefox` | Stock Firefox (WebDriver BiDi) | Fallback: attach over `127.0.0.1` BiDi; needs the remote port, which puts Firefox in robot mode |
 | `real-chrome` | Stock Google Chrome (CDP) | Attach to your running Google Chrome (`127.0.0.1` CDP via `DevToolsActivePort`) with existing profile & logins |
 | `real-safari` | safaridriver (Safari) | Isolated Safari automation window over loopback WebDriver. Not your personal profile |
+| `remote-edge` | Edge CDP over an owned SSH forward | Explicit host, ports, and SSH executable. Does not attach local Chrome, read a profile, or start Edge |
 
 ### Driving Electron apps
 
@@ -253,6 +254,20 @@ Safety, focus, and lifecycle guarantees (see [`docs/real-chrome.md`](docs/real-c
 - **Never stores credentials or cookies**: `storage save` and `storage load` are disabled for `real-chrome` and fail with an explicit error.
 - **Supported commands**: `session create|list|destroy`, `navigate`, `back`, `text`, `snapshot` (with `@e1` refs), `eval`, `click`, `type`, `press`, `hover`, `scroll`, `fill`, `select`, `drag`, `upload`, `dialog`, `wait`, `screenshot` (incl. `--full-page` and `-o`), `emulate-media`, `console`, `network`, `tabs` (`list|new|switch|close`), and `--frame` iframe scoping.
 - **Unsupported commands** (raise a clear runtime error): `storage save`, `storage load`, `resize`, `download list|save`, `electron-eval`, and `--relaunch`.
+
+### Remote Edge (`remote-edge`)
+
+`bp session create <name> --browser remote-edge` opens an owned SSH local forward and attaches through it to Edge CDP that is already listening on the remote machine's `127.0.0.1`. It requires `--ssh-path`, `--transport-host`, `--remote-port`, and `--local-port`. It does not start Edge, choose a profile, or attach to the Chrome on this Mac. `BatchMode=yes` only refuses prompts. A mock test is not Windows acceptance. See [`docs/windows-transport.md`](docs/windows-transport.md).
+
+```bash
+bp session create edge --browser remote-edge \
+  --ssh-path /path/to/ssh \
+  --transport-host edge-host \
+  --remote-port 9222 \
+  --local-port 9333
+```
+
+Destroy closes only the targets this session opened and the forward it started.
 
 ### Driving Safari (`real-safari`)
 

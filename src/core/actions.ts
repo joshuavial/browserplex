@@ -53,7 +53,7 @@ function realFirefoxSession(s: BrowserSession) {
 }
 
 function realChromeSession(s: BrowserSession) {
-  return s.type === "real-chrome" ? s.realChrome : undefined;
+  return s.type === "real-chrome" || s.type === "remote-edge" ? s.realChrome : undefined;
 }
 
 function realSafariSession(s: BrowserSession) {
@@ -196,6 +196,11 @@ export async function sessionCreate(args: {
   chromeUserDataDir?: string;
   relaunch?: boolean;
   wsUrl?: string;
+  // remote-edge: explicit SSH forward. No default binary, profile, or remote command.
+  sshPath?: string;
+  transportHost?: string;
+  remotePort?: number;
+  localPort?: number;
   // real-safari: loopback safaridriver. baseUrl is for tests.
   baseUrl?: string;
   safaridriverBin?: string;
@@ -208,10 +213,23 @@ export async function sessionCreate(args: {
     browserType === "electron" ||
     browserType === "real-firefox" ||
     browserType === "real-chrome" ||
+    browserType === "remote-edge" ||
     browserType === "real-safari" ||
     browserType === "firefox-ext"
       ? false
       : resolveHeadless(args);
+  const transportRequested = args.sshPath !== undefined || args.transportHost !== undefined
+    || args.remotePort !== undefined || args.localPort !== undefined;
+  if (browserType === "remote-edge") {
+    if (!args.sshPath || !args.transportHost || args.remotePort === undefined || args.localPort === undefined) {
+      throw new Error("remote-edge requires --ssh-path, --transport-host, --remote-port, and --local-port");
+    }
+    if (args.relaunch || args.chromeUserDataDir || args.firefoxProfile || args.firefoxApp || args.remoteDebuggingPort || args.wsUrl) {
+      throw new Error("remote-edge does not read a local profile, attach to local Chrome, or relaunch a browser");
+    }
+  } else if (transportRequested) {
+    throw new Error("ssh transport flags are only valid for --browser remote-edge");
+  }
   const launch =
     browserType === "chromium"
       ? { args: args.browserArgs }
@@ -243,6 +261,14 @@ export async function sessionCreate(args: {
           userDataDir: args.chromeUserDataDir,
           relaunch: args.relaunch,
           wsUrl: args.wsUrl,
+          startupTimeoutMs: args.startupTimeoutMs,
+        }
+      : browserType === "remote-edge"
+      ? {
+          sshPath: args.sshPath!,
+          host: args.transportHost!,
+          remotePort: args.remotePort!,
+          localPort: args.localPort!,
           startupTimeoutMs: args.startupTimeoutMs,
         }
       : browserType === "real-safari"
@@ -287,6 +313,12 @@ export async function sessionCreate(args: {
       data: { name: args.name, type: browserType, wsUrl: created.realChrome.wsUrl },
     };
   }
+  if (browserType === "remote-edge" && created.remoteEdge) {
+    return {
+      text: `Created remote-edge session '${args.name}' (CDP at ${created.remoteEdge.localWsUrl}). This mock path is not Windows acceptance.`,
+      data: { name: args.name, type: browserType, wsUrl: created.remoteEdge.localWsUrl },
+    };
+  }
   return { text: `Created ${browserType} session '${args.name}'${useHeadless ? "" : " (headed)"}` };
 }
 
@@ -323,7 +355,7 @@ export async function storageSave(args: {
   name?: string;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  if (s.type === "real-firefox" || s.type === "real-chrome" || s.type === "real-safari" || s.type === "firefox-ext") {
+  if (s.type === "real-firefox" || s.type === "real-chrome" || s.type === "real-safari" || s.type === "firefox-ext" || s.type === "remote-edge") {
     throw new Error(
       `storage_save is not supported for ${s.type} sessions (${s.type} never exports or stores cookies, storage state, or credentials)`,
     );
@@ -346,7 +378,7 @@ export async function storageLoad(args: {
   if (browserType === "tauri") {
     throw new Error("storage_load is not supported for tauri sessions");
   }
-  if (browserType === "real-firefox" || browserType === "real-chrome" || browserType === "real-safari" || browserType === "firefox-ext") {
+  if (browserType === "real-firefox" || browserType === "real-chrome" || browserType === "real-safari" || browserType === "firefox-ext" || browserType === "remote-edge") {
     throw new Error(
       `storage_load is not supported for ${browserType} sessions (${browserType} never imports or stores cookies, storage state, or credentials)`,
     );
@@ -409,7 +441,7 @@ export async function browserNavigate(args: { session: string; url: string }): P
   }
   requirePageBacked(s, "browser_navigate");
   await s.page.goto(args.url, { waitUntil: "domcontentloaded" });
-  if (s.type === "real-chrome") s.refMap = {};
+  if (s.type === "real-chrome" || s.type === "remote-edge") s.refMap = {};
   return { text: `Navigated to ${args.url}` };
 }
 
@@ -429,7 +461,7 @@ export async function browserNavigateBack(args: { session: string }): Promise<Ac
   }
   requirePageBacked(s, "browser_navigate_back");
   await s.page.goBack();
-  if (s.type === "real-chrome") s.refMap = {};
+  if (s.type === "real-chrome" || s.type === "remote-edge") s.refMap = {};
   return { text: `Navigated back to ${s.page.url()}` };
 }
 
@@ -854,11 +886,11 @@ export async function browserScroll(args: {
   }
   const readWindowScroll = () =>
     s.page.evaluate(() => ({ scrollX: window.scrollX, scrollY: window.scrollY }));
-  const beforePos = s.type === "real-chrome" ? await readWindowScroll() : undefined;
+  const beforePos = s.type === "real-chrome" || s.type === "remote-edge" ? await readWindowScroll() : undefined;
   await s.page.mouse.wheel(deltaX, deltaY);
   let pos = await readWindowScroll();
   if (
-    s.type === "real-chrome" &&
+    (s.type === "real-chrome" || s.type === "remote-edge") &&
     beforePos &&
     !args.selector &&
     (deltaX !== 0 || deltaY !== 0)
@@ -1096,8 +1128,8 @@ export async function browserEvaluate(args: { session: string; script: string })
 export async function electronEvaluate(args: { session: string; script: string }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
   requirePageBacked(s, "electron_evaluate");
-  if (s.type === "real-chrome") {
-    throw new Error("electron_evaluate is not supported for real-chrome sessions");
+  if (s.type === "real-chrome" || s.type === "remote-edge") {
+    throw new Error(`electron_evaluate is not supported for ${s.type} sessions`);
   }
   if (s.type !== "electron") {
     throw new Error(`Session '${args.session}' is not an electron session (type: ${s.type})`);
@@ -1124,6 +1156,11 @@ export async function browserResize(args: {
   if (s.type === "real-chrome") {
     throw new Error(
       "browser_resize is not supported for real-chrome sessions (refusing to resize the user's Chrome window)",
+    );
+  }
+  if (s.type === "remote-edge") {
+    throw new Error(
+      "browser_resize is not supported for remote-edge sessions (refusing to resize the remote browser window)",
     );
   }
   await s.page.setViewportSize({ width: args.width, height: args.height });
@@ -1208,6 +1245,9 @@ export async function browserDownloads(args: {
       "browser_downloads is not supported for real-chrome sessions (real-chrome leaves Chrome's native download settings untouched)",
     );
   }
+  if (s.type === "remote-edge") {
+    throw new Error("browser_downloads is not supported for remote-edge sessions");
+  }
   const downloads = [...s.downloads];
   if (args.clear) {
     s.downloads.length = 0;
@@ -1236,6 +1276,9 @@ export async function browserSaveDownload(args: {
     throw new Error(
       "browser_save_download is not supported for real-chrome sessions (real-chrome leaves Chrome's native download settings untouched)",
     );
+  }
+  if (s.type === "remote-edge") {
+    throw new Error("browser_save_download is not supported for remote-edge sessions");
   }
   const record = args.id
     ? s.downloads.find((download) => download.id === args.id)
