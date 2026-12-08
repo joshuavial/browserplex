@@ -244,7 +244,7 @@ describe("owned loopback forward", () => {
   it("stops only the owned child when startup times out", async () => {
     const fake = await fakeDir();
     const decoy = startDecoy();
-    const spec = await request(fake, { startupTimeoutMs: 250 });
+    const spec = await request(fake, { startupTimeoutMs: 1000 });
     spec.extraEnv = { ...spec.extraEnv, FAKE_SSH_MODE: "timeout" };
     await expect(startOwnedLoopbackForward(spec)).rejects.toThrow(/timed out/);
     const argv = JSON.parse(await readFile(fake.argvFile, "utf8")) as string[];
@@ -257,10 +257,10 @@ describe("owned loopback forward", () => {
   it("rejects a readiness probe that completes after the startup deadline", async () => {
     const fake = await fakeDir();
     const decoy = startDecoy();
-    const spec = await request(fake, { startupTimeoutMs: 150 });
+    const spec = await request(fake, { startupTimeoutMs: 1000 });
     spec.extraEnv = { ...spec.extraEnv, FAKE_SSH_MODE: "timeout" };
     spec.probe = async () => {
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => setTimeout(resolve, 1200));
       return true;
     };
     await expect(startOwnedLoopbackForward(spec)).rejects.toThrow(/timed out/);

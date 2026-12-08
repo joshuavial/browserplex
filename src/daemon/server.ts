@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import { sessionManager } from "../core/sessions.js";
 import { protectedRealFirefoxPids } from "../core/real-firefox.js";
 import { protectedRealSafariPids } from "../core/real-safari.js";
+import { protectedRemoteEdgePids } from "../core/remote-edge.js";
 import { attachExtensionLink, EXT_ATTACH_TOOL } from "../core/firefox-ext.js";
 import { actionDispatch } from "../core/dispatch.js";
 import { formatDuration } from "../core/actions.js";
@@ -137,7 +138,8 @@ async function handleRequest(line: string): Promise<DaemonResponse> {
       req.args?.type !== "real-firefox" &&
       req.args?.type !== "real-chrome" &&
       req.args?.type !== "real-safari" &&
-      req.args?.type !== "firefox-ext"
+      req.args?.type !== "firefox-ext" &&
+      req.args?.type !== "remote-edge"
     ) {
       await recordChildren();
     }
@@ -277,9 +279,9 @@ const LEDGER = ledgerPath(BASE_DIR);
 let reaping = false;
 let reapTimer: ReturnType<typeof setInterval> | null = null;
 
-/** Firefox and Safari pids bp must not ledger. A ledger kill walks descendants. */
+/** Firefox, Safari, and remote-edge forward pids bp must not ledger. A ledger kill walks descendants. */
 function protectedExternalBrowserPids(): Set<number> {
-  return new Set([...protectedRealFirefoxPids, ...protectedRealSafariPids]);
+  return new Set([...protectedRealFirefoxPids, ...protectedRealSafariPids, ...protectedRemoteEdgePids]);
 }
 
 /**

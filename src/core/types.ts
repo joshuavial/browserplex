@@ -2,12 +2,13 @@ import type { Browser, BrowserContext, Page, ElectronApplication, Download } fro
 import type { TauriLaunchOptions, TauriSession } from './tauri.js';
 import type { RealFirefoxLaunchOptions, RealFirefoxSession } from './real-firefox.js';
 import type { RealChromeLaunchOptions, RealChromeSession } from './real-chrome.js';
+import type { RemoteEdgeLaunchOptions, RemoteEdgeSession } from './remote-edge.js';
 import type { RealSafariLaunchOptions, RealSafariSession } from './real-safari.js';
 import type { FirefoxExtSession } from './firefox-ext.js';
 
-export type BrowserType = 'chromium' | 'firefox' | 'webkit' | 'camoufox' | 'electron' | 'tauri' | 'real-firefox' | 'real-chrome' | 'real-safari' | 'firefox-ext';
+export type BrowserType = 'chromium' | 'firefox' | 'webkit' | 'camoufox' | 'electron' | 'tauri' | 'real-firefox' | 'real-chrome' | 'real-safari' | 'firefox-ext' | 'remote-edge';
 
-export const BROWSER_TYPES: readonly BrowserType[] = ['chromium', 'firefox', 'webkit', 'camoufox', 'electron', 'tauri', 'real-firefox', 'real-chrome', 'real-safari', 'firefox-ext'];
+export const BROWSER_TYPES: readonly BrowserType[] = ['chromium', 'firefox', 'webkit', 'camoufox', 'electron', 'tauri', 'real-firefox', 'real-chrome', 'real-safari', 'firefox-ext', 'remote-edge'];
 
 /** Browser used when none is given: $BROWSERPLEX_BROWSER, else camoufox (passes bot walls chromium stalls on). */
 export function defaultBrowserType(): BrowserType {
@@ -42,7 +43,7 @@ export interface ElectronLaunchOptions {
   env?: Record<string, string>;
 }
 
-export type { TauriLaunchOptions, RealFirefoxLaunchOptions, RealChromeLaunchOptions, RealSafariLaunchOptions };
+export type { TauriLaunchOptions, RealFirefoxLaunchOptions, RealChromeLaunchOptions, RealSafariLaunchOptions, RemoteEdgeLaunchOptions };
 
 export interface ConsoleMessage {
   type: string;
@@ -95,6 +96,8 @@ export interface BrowserSession {
   /** Set for real-firefox (WebDriver BiDi) and firefox-ext (bp WebExtension) sessions. */
   realFirefox?: RealFirefoxSession | FirefoxExtSession;
   realChrome?: RealChromeSession;
+  /** Set for remote-edge. Owns the SSH forward and the CDP session it attached. */
+  remoteEdge?: RemoteEdgeSession;
   /** Set for real-safari (safaridriver WebDriver) sessions. */
   realSafari?: RealSafariSession;
   createdAt: Date;

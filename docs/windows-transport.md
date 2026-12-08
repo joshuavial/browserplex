@@ -24,10 +24,28 @@ The SSH destination is one token: a hostname or `user@host`, using letters, digi
 
 If `127.0.0.1:localPort` is already accepting, the module throws and does not spawn. If the child exits, the timer fires, or the abort signal fires before the local port accepts, the module signals that child and throws. A probe that finishes at or after `startupTimeoutMs` is a timeout even when the port is open by then. The module does not return a handle for a dead or late child. `connected()` becomes false when that child exits later. `close()` sends `SIGTERM`, then `SIGKILL` if needed, and only to the pid it spawned. Pid 0 and pid 1 are never signalled.
 
+## Remote Edge session
+
+`remote-edge` is the session type that uses this forward. It is not `real-chrome` and it does not read a Chrome profile or `DevToolsActivePort`.
+
+```text
+bp session create edge --browser remote-edge \
+  --ssh-path /path/to/ssh \
+  --transport-host edge-host \
+  --remote-port 9222 \
+  --local-port 9333
+```
+
+All four transport flags are required. There is no default SSH binary. The module fetches only `http://127.0.0.1:<localPort>/json/version` and refuses redirects. The advertised WebSocket must already be `ws://127.0.0.1:<remotePort>/...` with no user info. An omitted port is port 80, because that is the default for `ws://`. Its path is then rewritten to `ws://127.0.0.1:<localPort>/...` and passed to the existing Chrome CDP proxy as an explicit URL. A non-2xx response is a failure. This does not start Edge, attach to local Chrome, or send `Browser.close`.
+
+Destroy closes the targets this session opened, then the forward it started. The daemon reaper does not ledger that forward pid. `BatchMode=yes` still only refuses prompts.
+
+Chrome and Firefox on the NUC are not wired here (`browserplex-3g4.3` and `.4`). A passing mock is not Windows acceptance.
+
 ## What this does not do
 
-No CLI flag, session type, or browser adapter calls this yet. `validateLoopbackWsUrl` in `src/core/real-firefox.ts` remains the Firefox rule for `ws://127.0.0.1:<port>/session`. Wiring a forwarded port into Edge, Chrome, or Firefox is a separate bead (`browserplex-3g4.2` through `.4`).
+`validateLoopbackWsUrl` in `src/core/real-firefox.ts` remains the Firefox rule for `ws://127.0.0.1:<port>/session`.
 
-Tests in `src/__tests__/remote-transport.test.ts` run a temporary fake executable and a synthetic `127.0.0.1` listener. They do not run `/usr/bin/ssh` or contact a host. A passing test does not mean the Windows tunnel works.
+Tests in `src/__tests__/remote-transport.test.ts` and `src/__tests__/remote-edge.test.ts` run a temporary fake executable and a synthetic `127.0.0.1` listener. They do not run `/usr/bin/ssh` or contact a host. A passing test does not mean the Windows tunnel works.
 
 The NUC's Ubuntu WSL distro is the production NAS. Nothing in this module authorizes an SSH, WSL, or browser command against it.
