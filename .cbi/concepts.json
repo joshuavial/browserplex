@@ -157,6 +157,15 @@
               "files": [
                 "src/core/real-safari.ts"
               ]
+            },
+            {
+              "id": "loopback-forward",
+              "name": "Owned loopback forward",
+              "summary": "Starts an owned ssh -N local forward to a remote 127.0.0.1 port and exposes it on local 127.0.0.1. The SSH executable is injected, no remote command is sent, and cleanup signals only the spawned child.",
+              "role": "service",
+              "files": [
+                "src/core/remote-transport.ts"
+              ]
             }
           ]
         }
@@ -192,6 +201,7 @@
             "src/__tests__/real-firefox-unit.test.ts",
             "src/__tests__/real-safari-unit.test.ts",
             "src/__tests__/reaper.test.ts",
+            "src/__tests__/remote-transport.test.ts",
             "src/__tests__/tauri.test.ts",
             "vitest.config.ts"
           ],
@@ -317,6 +327,7 @@
             "docs/plans/process/browserplex-2mv-DOCS.md",
             "docs/plans/process/browserplex-2mv-PLAN.md",
             "docs/plans/process/browserplex-2mv-VERIFY.md",
+            "docs/plans/process/browserplex-3g4.1-PLAN.md",
             "docs/plans/process/browserplex-7p0.1-DOCS.md",
             "docs/plans/process/browserplex-7p0.1-PLAN.md",
             "docs/plans/process/browserplex-7p0.1-VERIFY.md",
@@ -343,7 +354,8 @@
             "docs/real-chrome.md",
             "docs/real-firefox.md",
             "docs/real-safari.md",
-            "docs/tauri.md"
+            "docs/tauri.md",
+            "docs/windows-transport.md"
           ]
         }
       ]
@@ -823,6 +835,11 @@
       "label": "launches a fresh headless private profile",
       "via": "spawned Firefox process",
       "at": "scripts/qa-firefox-upload.mjs:startFirefox"
+    },
+    {
+      "from": "unit-tests",
+      "to": "loopback-forward",
+      "label": "tests the owned loopback forward with a fake executable"
     }
   ]
 }
