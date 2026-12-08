@@ -1,5 +1,5 @@
 {
-  "summary": "Browserplex provides a bp CLI and MCP stdio server for named browser and app automation sessions, backed by shared actions and a persistent local daemon. It supports isolated engines, attached browsers, a Firefox native-messaging extension and optional Firefox signing tooling, including an owned safaridriver session for Safari.",
+  "summary": "Browserplex provides a bp CLI and MCP stdio server for named browser and app automation sessions, backed by shared actions and a persistent local daemon. It supports isolated engines, attached browsers, a Firefox native-messaging extension, an owned safaridriver session, and an explicit remote-edge SSH loopback that does not start Edge or attach local Chrome.",
   "concepts": [
     {
       "id": "interfaces",
@@ -22,7 +22,7 @@
         {
           "id": "daemon",
           "name": "Session daemon and IPC",
-          "summary": "Owns long-lived browser sessions behind a Unix socket with request framing, client correlation and idle shutdown.",
+          "summary": "Owns long-lived browser sessions behind a Unix socket with request framing, client correlation and idle shutdown. The reaper does not ledger Firefox, Safari, or remote-edge forward pids.",
           "role": "service",
           "files": [
             "src/daemon/client.ts",
@@ -166,6 +166,15 @@
               "files": [
                 "src/core/remote-transport.ts"
               ]
+            },
+            {
+              "id": "remote-edge",
+              "name": "Remote Edge session",
+              "summary": "Starts one owned SSH loopback forward and reads only the local /json/version endpoint, refusing redirects. It rewrites a ws://127.0.0.1 debugger URL with no userinfo onto the local port and attaches through the Chrome CDP proxy. It does not start Edge, read a profile, or launch local Chrome.",
+              "role": "service",
+              "files": [
+                "src/core/remote-edge.ts"
+              ]
             }
           ]
         }
@@ -190,7 +199,7 @@
         {
           "id": "unit-tests",
           "name": "Unit and protocol tests",
-          "summary": "Exercises command/schema contracts, framing and adapters with mocks and local protocol fixtures; the reaper suite also creates synthetic processes.",
+          "summary": "Exercises command/schema contracts, framing and adapters with mocks and local protocol fixtures. The reaper suite creates synthetic processes. Remote-edge and the loopback forward use a fake executable and synthetic 127.0.0.1 CDP.",
           "role": "core",
           "files": [
             "src/__tests__/commands.test.ts",
@@ -201,6 +210,7 @@
             "src/__tests__/real-firefox-unit.test.ts",
             "src/__tests__/real-safari-unit.test.ts",
             "src/__tests__/reaper.test.ts",
+            "src/__tests__/remote-edge.test.ts",
             "src/__tests__/remote-transport.test.ts",
             "src/__tests__/tauri.test.ts",
             "vitest.config.ts"
@@ -328,6 +338,7 @@
             "docs/plans/process/browserplex-2mv-PLAN.md",
             "docs/plans/process/browserplex-2mv-VERIFY.md",
             "docs/plans/process/browserplex-3g4.1-PLAN.md",
+            "docs/plans/process/browserplex-3g4.2-PLAN.md",
             "docs/plans/process/browserplex-7p0.1-DOCS.md",
             "docs/plans/process/browserplex-7p0.1-PLAN.md",
             "docs/plans/process/browserplex-7p0.1-VERIFY.md",
@@ -840,6 +851,36 @@
       "from": "unit-tests",
       "to": "loopback-forward",
       "label": "tests the owned loopback forward with a fake executable"
+    },
+    {
+      "from": "sessions",
+      "to": "remote-edge",
+      "label": "starts a remote-edge session"
+    },
+    {
+      "from": "daemon",
+      "to": "remote-edge",
+      "label": "keeps the owned forward pid out of the reaper ledger"
+    },
+    {
+      "from": "contracts",
+      "to": "remote-edge",
+      "label": "uses the remote-edge session types"
+    },
+    {
+      "from": "remote-edge",
+      "to": "loopback-forward",
+      "label": "starts the owned loopback forward"
+    },
+    {
+      "from": "remote-edge",
+      "to": "cdp",
+      "label": "attaches through the Chrome CDP proxy"
+    },
+    {
+      "from": "unit-tests",
+      "to": "remote-edge",
+      "label": "tests remote-edge with a fake executable and synthetic CDP"
     }
   ]
 }
