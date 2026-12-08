@@ -161,7 +161,7 @@
             {
               "id": "loopback-forward",
               "name": "Owned loopback forward",
-              "summary": "Starts an owned ssh -N local forward to a remote 127.0.0.1 port and exposes it on local 127.0.0.1. The shared helper reads only the local /json/version endpoint, refuses redirects and userinfo, and rewrites the debugger URL onto the local port. Cleanup signals only the spawned child.",
+              "summary": "Starts an owned ssh -N local forward to a remote 127.0.0.1 port and exposes it on local 127.0.0.1. The shared helper reads only the local /json/version endpoint, refuses redirects and userinfo, and rewrites the debugger URL onto the local port. A Browser label with a control character or a Unicode line break is dropped. Cleanup signals only the spawned child.",
               "role": "service",
               "files": [
                 "src/core/remote-transport.ts",
