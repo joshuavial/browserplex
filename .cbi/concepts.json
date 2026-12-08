@@ -1,5 +1,5 @@
 {
-  "summary": "Browserplex provides a bp CLI and MCP stdio server for named browser and app automation sessions, backed by shared actions and a persistent local daemon. It supports isolated engines, attached browsers, a Firefox native-messaging extension, an owned safaridriver session, and an explicit remote-edge SSH loopback that does not start Edge or attach local Chrome.",
+  "summary": "Browserplex provides a bp CLI and MCP stdio server for named browser and app automation sessions, backed by shared actions and a persistent local daemon. It supports isolated engines, attached browsers, a Firefox native-messaging extension, an owned safaridriver session, and explicit remote-edge and remote-chrome SSH loopbacks that do not start a browser or attach local Chrome.",
   "concepts": [
     {
       "id": "interfaces",
@@ -161,19 +161,29 @@
             {
               "id": "loopback-forward",
               "name": "Owned loopback forward",
-              "summary": "Starts an owned ssh -N local forward to a remote 127.0.0.1 port and exposes it on local 127.0.0.1. The SSH executable is injected, no remote command is sent, and cleanup signals only the spawned child.",
+              "summary": "Starts an owned ssh -N local forward to a remote 127.0.0.1 port and exposes it on local 127.0.0.1. The shared helper reads only the local /json/version endpoint, refuses redirects and userinfo, and rewrites the debugger URL onto the local port. Cleanup signals only the spawned child.",
               "role": "service",
               "files": [
-                "src/core/remote-transport.ts"
+                "src/core/remote-transport.ts",
+                "src/core/remote-loopback-cdp.ts"
               ]
             },
             {
               "id": "remote-edge",
               "name": "Remote Edge session",
-              "summary": "Starts one owned SSH loopback forward and reads only the local /json/version endpoint, refusing redirects. It rewrites a ws://127.0.0.1 debugger URL with no userinfo onto the local port. An omitted or default port is 80. It does not start Edge, read a profile, or launch local Chrome.",
+              "summary": "Wraps the shared loopback helper as a remote-edge session and drops the Browser label. It does not start Edge, read a profile, or launch local Chrome.",
               "role": "service",
               "files": [
                 "src/core/remote-edge.ts"
+              ]
+            },
+            {
+              "id": "remote-chrome",
+              "name": "Remote Chrome session",
+              "summary": "Wraps the shared loopback helper as a remote-chrome session and keeps a single-line CDP Browser label. It is not real-chrome: it does not read a profile, DevToolsActivePort, or launch Chrome on this machine. The label is not proof of Windows.",
+              "role": "service",
+              "files": [
+                "src/core/remote-chrome.ts"
               ]
             }
           ]
@@ -199,7 +209,7 @@
         {
           "id": "unit-tests",
           "name": "Unit and protocol tests",
-          "summary": "Exercises command/schema contracts, framing and adapters with mocks and local protocol fixtures. The reaper suite creates synthetic processes. Remote-edge and the loopback forward use a fake executable and synthetic 127.0.0.1 CDP.",
+          "summary": "Exercises command/schema contracts, framing and adapters with mocks and local protocol fixtures. The reaper suite creates synthetic processes. Remote Edge, remote Chrome, and the loopback forward use a fake executable and synthetic 127.0.0.1 CDP.",
           "role": "core",
           "files": [
             "src/__tests__/commands.test.ts",
@@ -213,7 +223,8 @@
             "src/__tests__/remote-edge.test.ts",
             "src/__tests__/remote-transport.test.ts",
             "src/__tests__/tauri.test.ts",
-            "vitest.config.ts"
+            "vitest.config.ts",
+            "src/__tests__/remote-chrome.test.ts"
           ],
           "entry": false
         },
@@ -881,6 +892,41 @@
       "from": "unit-tests",
       "to": "remote-edge",
       "label": "tests remote-edge with a fake executable and synthetic CDP"
+    },
+    {
+      "from": "sessions",
+      "to": "remote-chrome",
+      "label": "starts a remote-chrome session"
+    },
+    {
+      "from": "contracts",
+      "to": "remote-chrome",
+      "label": "uses the remote-chrome session types"
+    },
+    {
+      "from": "daemon",
+      "to": "remote-chrome",
+      "label": "skips ledgering a remote-chrome forward"
+    },
+    {
+      "from": "remote-chrome",
+      "to": "loopback-forward",
+      "label": "starts the shared loopback helper"
+    },
+    {
+      "from": "remote-chrome",
+      "to": "cdp",
+      "label": "uses the Chrome CDP session types"
+    },
+    {
+      "from": "loopback-forward",
+      "to": "cdp",
+      "label": "attaches through the Chrome CDP proxy"
+    },
+    {
+      "from": "unit-tests",
+      "to": "remote-chrome",
+      "label": "tests remote-chrome with a fake executable and synthetic CDP"
     }
   ]
 }
