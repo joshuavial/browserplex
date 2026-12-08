@@ -45,7 +45,7 @@ content, interact, screenshot, run JS, and inspect console/network.
 
 ## The loop you will almost always run
 \`\`\`
-bp session create web                      # once; camoufox by default (stealth Firefox, gets past Cloudflare walls). -b chromium|firefox|webkit|electron|tauri|firefox-ext|real-firefox|real-chrome to override, or set BROWSERPLEX_BROWSER. Headless by default — add --headed for a visible window (electron is always headed; firefox-ext drives your everyday Firefox through the bp extension; real-firefox / real-chrome attach to your running browser on 127.0.0.1, and real-firefox puts Firefox in robot mode).
+bp session create web                      # once; camoufox by default (stealth Firefox, gets past Cloudflare walls). -b chromium|firefox|webkit|electron|tauri|firefox-ext|real-firefox|real-chrome|real-safari to override, or set BROWSERPLEX_BROWSER. Headless by default — add --headed for a visible window (electron is always headed; firefox-ext drives your everyday Firefox through the bp extension; real-firefox / real-chrome attach to your running browser on 127.0.0.1, and real-firefox puts Firefox in robot mode; real-safari starts an isolated safaridriver session).
 bp navigate <url> -s web                    # -s/--session selects the session; every browser command needs it (omitting it errors)
 bp snapshot -s web                          # READ the page: prints an accessibility tree with refs (@e1, @e2, …)
 bp click @e3 -s web                         # act using a ref FROM THE SNAPSHOT YOU JUST TOOK

@@ -3,6 +3,7 @@ import net from "node:net";
 import { promises as fs } from "node:fs";
 import { sessionManager } from "../core/sessions.js";
 import { protectedRealFirefoxPids } from "../core/real-firefox.js";
+import { protectedRealSafariPids } from "../core/real-safari.js";
 import { attachExtensionLink, EXT_ATTACH_TOOL } from "../core/firefox-ext.js";
 import { actionDispatch } from "../core/dispatch.js";
 import { formatDuration } from "../core/actions.js";
@@ -135,6 +136,7 @@ async function handleRequest(line: string): Promise<DaemonResponse> {
       (req.tool === "session_create" || req.tool === "storage_load") &&
       req.args?.type !== "real-firefox" &&
       req.args?.type !== "real-chrome" &&
+      req.args?.type !== "real-safari" &&
       req.args?.type !== "firefox-ext"
     ) {
       await recordChildren();
@@ -275,6 +277,11 @@ const LEDGER = ledgerPath(BASE_DIR);
 let reaping = false;
 let reapTimer: ReturnType<typeof setInterval> | null = null;
 
+/** Firefox and Safari pids bp must not ledger. A ledger kill walks descendants. */
+function protectedExternalBrowserPids(): Set<number> {
+  return new Set([...protectedRealFirefoxPids, ...protectedRealSafariPids]);
+}
+
 /**
  * One reaper pass: destroy sessions idle past the threshold (same path as `bp session destroy`),
  * then kill ledger-tracked browser/app processes that no longer belong to a live session.
@@ -299,13 +306,13 @@ async function reapOnce(): Promise<void> {
     }
 
     const procs = await listProcesses();
-    const ledger = updateLedger(await readLedger(LEDGER), procs, process.pid, new Date(), protectedRealFirefoxPids);
+    const ledger = updateLedger(await readLedger(LEDGER), procs, process.pid, new Date(), protectedExternalBrowserPids());
     const busy = sessionManager.list().length > 0 || inFlight > 0;
-    for (const orphan of findOrphans(ledger, procs, process.pid, busy, protectedRealFirefoxPids)) {
+    for (const orphan of findOrphans(ledger, procs, process.pid, busy, protectedExternalBrowserPids())) {
       const pids = await killTree(orphan, procs);
       log(`reaped orphan bp process ${orphan.pid} (+${pids.length - 1} descendants): ${orphan.command.slice(0, 160)}`);
     }
-    await writeLedger(LEDGER, updateLedger(ledger, await listProcesses(), process.pid, new Date(), protectedRealFirefoxPids));
+    await writeLedger(LEDGER, updateLedger(ledger, await listProcesses(), process.pid, new Date(), protectedExternalBrowserPids()));
   } catch (e) {
     log(`reaper pass failed: ${e instanceof Error ? e.message : String(e)}`);
   } finally {
@@ -321,7 +328,7 @@ async function recordChildren(): Promise<void> {
   try {
     await writeLedger(
       LEDGER,
-      updateLedger(await readLedger(LEDGER), await listProcesses(), process.pid, new Date(), protectedRealFirefoxPids),
+      updateLedger(await readLedger(LEDGER), await listProcesses(), process.pid, new Date(), protectedExternalBrowserPids()),
     );
   } catch (e) {
     log(`could not record child processes: ${e instanceof Error ? e.message : String(e)}`);

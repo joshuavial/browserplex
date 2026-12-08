@@ -127,6 +127,27 @@ describe('parseCommand: headless/headed flags (gh #1)', () => {
     expect(() => parseCommand(['scroll', 'diagonal', '-s', 'x-likes'])).toThrow(/down\|up\|left\|right/);
   });
 
+  it('parses real-safari options on session create', () => {
+    const create = parseCommand([
+      'session',
+      'create',
+      'safari',
+      '--browser',
+      'real-safari',
+      '--safaridriver-port',
+      '48231',
+      '--safaridriver',
+      '/usr/bin/safaridriver',
+    ]);
+    expect(create.spec.tool).toBe('session_create');
+    expect(create.args).toMatchObject({
+      name: 'safari',
+      type: 'real-safari',
+      safariPort: 48231,
+      safaridriverBin: '/usr/bin/safaridriver',
+    });
+  });
+
   it('parses real-chrome options on session create', () => {
     const create = parseCommand([
       'session',

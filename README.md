@@ -2,7 +2,7 @@
 
 > **Why this exists:** The standard Playwright MCP server doesn't support multiple concurrent users. When multiple AI agents try to use it simultaneously, they conflict over the single browser instance. Browserplex solves this by providing named sessions, allowing each agent to manage its own isolated browser session.
 
-MCP server for managing multiple named browser sessions. Built on Playwright with support for Chromium, Firefox, WebKit (Safari), Camoufox (stealth Firefox), Electron, agent-backed Tauri apps, your everyday installed Firefox through the bp extension (`firefox-ext`) or over WebDriver BiDi (`real-firefox`), and stock running Google Chrome over CDP (`real-chrome`).
+MCP server for managing multiple named browser sessions. Built on Playwright with support for Chromium, Firefox, WebKit, Camoufox (stealth Firefox), Electron, agent-backed Tauri apps, your everyday installed Firefox through the bp extension (`firefox-ext`) or over WebDriver BiDi (`real-firefox`), stock running Google Chrome over CDP (`real-chrome`), and stock Safari through safaridriver (`real-safari`).
 
 ## Installation
 
@@ -106,13 +106,14 @@ the Electron **main** process (the script body receives the Electron module as `
 |------|--------|----------|
 | `chromium` | Chrome/Edge | Fast, good DevTools; trips bot checks (Cloudflare) |
 | `firefox` | Firefox | Standard Firefox browser |
-| `webkit` | Safari | Test Safari rendering, iOS compatibility |
+| `webkit` | Playwright WebKit | Test WebKit rendering |
 | `camoufox` | Firefox | Default. Stealth browsing, anti-detection |
 | `electron` | Electron | Drive an Electron desktop app (renderer + preload bridge) |
 | `tauri` | Tauri WKWebView | Drive a trusted debug/test Tauri app through its injected automation agent |
 | `firefox-ext` | Your Firefox (bp extension) | Default for your own Firefox: drive background tabs with your logins, no remote port, no robot mode |
 | `real-firefox` | Stock Firefox (WebDriver BiDi) | Fallback: attach over `127.0.0.1` BiDi; needs the remote port, which puts Firefox in robot mode |
 | `real-chrome` | Stock Google Chrome (CDP) | Attach to your running Google Chrome (`127.0.0.1` CDP via `DevToolsActivePort`) with existing profile & logins |
+| `real-safari` | safaridriver (Safari) | Isolated Safari automation window over loopback WebDriver. Not your personal profile |
 
 ### Driving Electron apps
 
@@ -251,6 +252,19 @@ Safety, focus, and lifecycle guarantees (see [`docs/real-chrome.md`](docs/real-c
 - **Never stores credentials or cookies**: `storage save` and `storage load` are disabled for `real-chrome` and fail with an explicit error.
 - **Supported commands**: `session create|list|destroy`, `navigate`, `back`, `text`, `snapshot` (with `@e1` refs), `eval`, `click`, `type`, `press`, `hover`, `scroll`, `fill`, `select`, `drag`, `upload`, `dialog`, `wait`, `screenshot` (incl. `--full-page` and `-o`), `emulate-media`, `console`, `network`, `tabs` (`list|new|switch|close`), and `--frame` iframe scoping.
 - **Unsupported commands** (raise a clear runtime error): `storage save`, `storage load`, `resize`, `download list|save`, `electron-eval`, and `--relaunch`.
+
+### Driving Safari (`real-safari`)
+
+`bp session create <name> --browser real-safari` starts `safaridriver` and opens a Safari **automation** window. Apple isolates that window from normal Safari windows, your profile, history, and AutoFill. It is not `webkit` (Playwright's bundled WebKit) and it does not attach to your everyday Safari. See [`docs/real-safari.md`](docs/real-safari.md).
+
+Remote automation is off until you turn it on yourself. bp will not run `safaridriver --enable` or change Safari's Develop settings. One WebDriver session can attach to Safari at a time, and the automation window shows Safari's glass pane while it is driven.
+
+```bash
+bp session create safari --browser real-safari
+bp navigate https://example.com -s safari
+bp text -s safari
+bp session destroy safari
+```
 
 ## Tools
 

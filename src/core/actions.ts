@@ -56,9 +56,19 @@ function realChromeSession(s: BrowserSession) {
   return s.type === "real-chrome" ? s.realChrome : undefined;
 }
 
+function realSafariSession(s: BrowserSession) {
+  return s.type === "real-safari" ? s.realSafari : undefined;
+}
+
 function rejectRealFirefoxFrame(frame: string[] | undefined): void {
   if (frame && frame.length > 0) {
     throw new Error("iframe --frame scoping is not supported for real-firefox or firefox-ext sessions");
+  }
+}
+
+function rejectRealSafariFrame(frame: string[] | undefined): void {
+  if (frame && frame.length > 0) {
+    throw new Error("iframe --frame scoping is not supported for real-safari sessions");
   }
 }
 
@@ -66,7 +76,7 @@ function requirePageBacked(s: BrowserSession, action: string): void {
   if (s.type === "tauri") {
     throw new Error(`${action} is not supported for tauri sessions`);
   }
-  if (s.type === "real-firefox" || s.type === "firefox-ext") {
+  if (s.type === "real-firefox" || s.type === "firefox-ext" || s.type === "real-safari") {
     throw new Error(`${action} is not supported for ${s.type} sessions`);
   }
 }
@@ -186,12 +196,20 @@ export async function sessionCreate(args: {
   chromeUserDataDir?: string;
   relaunch?: boolean;
   wsUrl?: string;
+  // real-safari: loopback safaridriver. baseUrl is for tests.
+  baseUrl?: string;
+  safaridriverBin?: string;
+  safariPort?: number;
 }): Promise<ActionResult> {
   const browserType = args.type ?? defaultBrowserType();
   // All browser types default to headless; `headed` (or headless:false) opts into a visible window.
   // Electron always opens a real window regardless; real-firefox / real-chrome / firefox-ext attach to a running browser.
   const useHeadless =
-    browserType === "electron" || browserType === "real-firefox" || browserType === "real-chrome" || browserType === "firefox-ext"
+    browserType === "electron" ||
+    browserType === "real-firefox" ||
+    browserType === "real-chrome" ||
+    browserType === "real-safari" ||
+    browserType === "firefox-ext"
       ? false
       : resolveHeadless(args);
   const launch =
@@ -227,7 +245,17 @@ export async function sessionCreate(args: {
           wsUrl: args.wsUrl,
           startupTimeoutMs: args.startupTimeoutMs,
         }
+      : browserType === "real-safari"
+      ? {
+          port: args.safariPort,
+          baseUrl: args.baseUrl,
+          safaridriverBin: args.safaridriverBin,
+          startupTimeoutMs: args.startupTimeoutMs,
+        }
       : undefined;
+  if (browserType === "real-safari" && args.relaunch) {
+    throw new Error("--relaunch is not supported for real-safari sessions (bp does not quit or relaunch Safari)");
+  }
   const created = await sessionManager.create(args.name, browserType, useHeadless, launch);
   if (browserType === "firefox-ext") {
     return {
@@ -243,6 +271,14 @@ export async function sessionCreate(args: {
         `(navigator.webdriver is true; Cloudflare and similar sites challenge or block it). ` +
         `Prefer --browser firefox-ext for your everyday Firefox.`,
       data: { name: args.name, type: browserType, wsUrl: created.realFirefox.wsUrl },
+    };
+  }
+  if (browserType === "real-safari" && created.realSafari) {
+    return {
+      text:
+        `Created real-safari session '${args.name}' (safaridriver at ${created.realSafari.baseUrl}). ` +
+        `The automation window is isolated from your Safari profile. bp does not enable remote automation.`,
+      data: { name: args.name, type: browserType, baseUrl: created.realSafari.baseUrl },
     };
   }
   if (browserType === "real-chrome" && created.realChrome) {
@@ -287,7 +323,7 @@ export async function storageSave(args: {
   name?: string;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  if (s.type === "real-firefox" || s.type === "real-chrome" || s.type === "firefox-ext") {
+  if (s.type === "real-firefox" || s.type === "real-chrome" || s.type === "real-safari" || s.type === "firefox-ext") {
     throw new Error(
       `storage_save is not supported for ${s.type} sessions (${s.type} never exports or stores cookies, storage state, or credentials)`,
     );
@@ -310,7 +346,7 @@ export async function storageLoad(args: {
   if (browserType === "tauri") {
     throw new Error("storage_load is not supported for tauri sessions");
   }
-  if (browserType === "real-firefox" || browserType === "real-chrome" || browserType === "firefox-ext") {
+  if (browserType === "real-firefox" || browserType === "real-chrome" || browserType === "real-safari" || browserType === "firefox-ext") {
     throw new Error(
       `storage_load is not supported for ${browserType} sessions (${browserType} never imports or stores cookies, storage state, or credentials)`,
     );
@@ -365,6 +401,12 @@ export async function browserNavigate(args: { session: string; url: string }): P
     s.refMap = {};
     return { text: `Navigated to ${args.url}` };
   }
+  const rs = realSafariSession(s);
+  if (rs) {
+    await rs.navigate(args.url);
+    s.refMap = {};
+    return { text: `Navigated to ${args.url}` };
+  }
   requirePageBacked(s, "browser_navigate");
   await s.page.goto(args.url, { waitUntil: "domcontentloaded" });
   if (s.type === "real-chrome") s.refMap = {};
@@ -376,6 +418,12 @@ export async function browserNavigateBack(args: { session: string }): Promise<Ac
   const rf = realFirefoxSession(s);
   if (rf) {
     const { url } = await rf.navigateBack();
+    s.refMap = {};
+    return { text: `Navigated back to ${url}` };
+  }
+  const rs = realSafariSession(s);
+  if (rs) {
+    const { url } = await rs.navigateBack();
     s.refMap = {};
     return { text: `Navigated back to ${url}` };
   }
@@ -398,6 +446,15 @@ export async function browserText(args: {
   if (rf) {
     rejectRealFirefoxFrame(frame);
     const res = await rf.getText(args.selector, s.refMap, t);
+    return {
+      text: res.text,
+      data: { title: res.title, url: res.url, text: res.text },
+    };
+  }
+  const rs = realSafariSession(s);
+  if (rs) {
+    rejectRealSafariFrame(frame);
+    const res = await rs.getText(args.selector, s.refMap, t);
     return {
       text: res.text,
       data: { title: res.title, url: res.url, text: res.text },
@@ -448,6 +505,26 @@ export async function browserSnapshot(args: {
   if (rf) {
     rejectRealFirefoxFrame(frame);
     const snapshot = await rf.snapshot({
+      interactive: args.interactive ?? false,
+      compact: args.compact ?? false,
+      maxDepth: args.maxDepth,
+      selector: args.selector,
+    });
+    s.refMap = snapshot.refs;
+    const stats = getSnapshotStats(snapshot.tree, snapshot.refs);
+    return {
+      text:
+        `Page: ${snapshot.title}\nURL: ${snapshot.url}\n` +
+        `Stats: ${stats.refs} refs, ${stats.interactive} interactive, ~${stats.tokens} tokens\n\n` +
+        `${snapshot.tree}\n\n` +
+        `Use refs like @e1, @e2 with browser_click, browser_type, etc.`,
+      data: { title: snapshot.title, url: snapshot.url, stats },
+    };
+  }
+  const rs = realSafariSession(s);
+  if (rs) {
+    rejectRealSafariFrame(frame);
+    const snapshot = await rs.snapshot({
       interactive: args.interactive ?? false,
       compact: args.compact ?? false,
       maxDepth: args.maxDepth,
@@ -541,8 +618,11 @@ export async function browserTakeScreenshot(args: {
     };
   }
   const rf = realFirefoxSession(s);
+  const rs = realSafariSession(s);
   const rawBuffer = rf
     ? await rf.screenshot({ fullPage: args.fullPage ?? false })
+    : rs
+    ? await rs.screenshot({ fullPage: args.fullPage ?? false })
     : await s.page.screenshot({ fullPage: args.fullPage ?? false });
 
   if (args.savePath) {
@@ -596,6 +676,12 @@ export async function browserClick(args: {
     await rf.click(args.selector, s.refMap, t);
     return { text: `Clicked '${args.selector}'` };
   }
+  const rs = realSafariSession(s);
+  if (rs) {
+    rejectRealSafariFrame(frame);
+    await rs.click(args.selector, s.refMap, t);
+    return { text: `Clicked '${args.selector}'` };
+  }
   const tauri = tauriSession(s);
   if (tauri) {
     await tauri.command({ command: "click", selector: args.selector, timeoutMs: t });
@@ -621,6 +707,12 @@ export async function browserType(args: {
   if (rf) {
     rejectRealFirefoxFrame(frame);
     await rf.type(args.selector, args.text, Boolean(args.submit), s.refMap, t);
+    return { text: `Typed into '${args.selector}'${args.submit ? " and submitted" : ""}` };
+  }
+  const rs = realSafariSession(s);
+  if (rs) {
+    rejectRealSafariFrame(frame);
+    await rs.type(args.selector, args.text, Boolean(args.submit), s.refMap, t);
     return { text: `Typed into '${args.selector}'${args.submit ? " and submitted" : ""}` };
   }
   const tauri = tauriSession(s);
@@ -650,6 +742,11 @@ export async function browserPressKey(args: { session: string; key: string }): P
     await rf.pressKey(args.key);
     return { text: `Pressed '${args.key}'` };
   }
+  const rs = realSafariSession(s);
+  if (rs) {
+    await rs.pressKey(args.key);
+    return { text: `Pressed '${args.key}'` };
+  }
   requirePageBacked(s, "browser_press_key");
   // keyboard.press dispatches at the page level, not at an element — so it
   // operates on whichever element currently has focus (which can be inside
@@ -673,6 +770,12 @@ export async function browserHover(args: {
   if (rf) {
     rejectRealFirefoxFrame(frame);
     await rf.hover(args.selector, s.refMap, t);
+    return { text: `Hovering over '${args.selector}'` };
+  }
+  const rs = realSafariSession(s);
+  if (rs) {
+    rejectRealSafariFrame(frame);
+    await rs.hover(args.selector, s.refMap, t);
     return { text: `Hovering over '${args.selector}'` };
   }
   requirePageBacked(s, "browser_hover");
@@ -706,6 +809,23 @@ export async function browserScroll(args: {
   if (rf) {
     rejectRealFirefoxFrame(frame);
     const res = await rf.scroll({
+      direction: dir,
+      amount,
+      dx: args.dx,
+      dy: args.dy,
+      selector: args.selector,
+      refMap: s.refMap,
+      timeoutMs: t,
+    });
+    return {
+      text: `Scrolled (${res.deltaX}, ${res.deltaY}) to (${res.scrollX}, ${res.scrollY})`,
+      data: res,
+    };
+  }
+  const rs = realSafariSession(s);
+  if (rs) {
+    rejectRealSafariFrame(frame);
+    const res = await rs.scroll({
       direction: dir,
       amount,
       dx: args.dx,
@@ -843,6 +963,12 @@ export async function browserFillForm(args: {
     await rf.fillForm(args.fields, s.refMap, t);
     return { text: `Filled ${args.fields.length} form field(s)` };
   }
+  const rs = realSafariSession(s);
+  if (rs) {
+    rejectRealSafariFrame(frame);
+    await rs.fillForm(args.fields, s.refMap, t);
+    return { text: `Filled ${args.fields.length} form field(s)` };
+  }
   requirePageBacked(s, "browser_fill_form");
   // All fields share the same iframe scope — typical for multi-field forms
   // inside one Stripe Elements iframe or one embedded checkout. For a cross-
@@ -901,6 +1027,19 @@ export async function browserWaitFor(args: {
       text: args.selector ? `Element '${args.selector}' is ${waitState}` : "Page load complete",
     };
   }
+  const rs = realSafariSession(s);
+  if (rs) {
+    rejectRealSafariFrame(frame);
+    await rs.waitFor({
+      selector: args.selector,
+      state: waitState,
+      refMap: s.refMap,
+      timeoutMs: t,
+    });
+    return {
+      text: args.selector ? `Element '${args.selector}' is ${waitState}` : "Page load complete",
+    };
+  }
   const tauri = tauriSession(s);
   if (tauri) {
     if (!args.selector) {
@@ -928,6 +1067,11 @@ export async function browserEvaluate(args: { session: string; script: string })
   const rf = realFirefoxSession(s);
   if (rf) {
     const result = await rf.evaluate(args.script);
+    return { text: JSON.stringify(result, null, 2) as string, data: result };
+  }
+  const rs = realSafariSession(s);
+  if (rs) {
+    const result = await rs.evaluate(args.script);
     return { text: JSON.stringify(result, null, 2) as string, data: result };
   }
   const tauri = tauriSession(s);
@@ -966,6 +1110,11 @@ export async function browserResize(args: {
   height: number;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
+  const rs = realSafariSession(s);
+  if (rs) {
+    await rs.resize(args.width, args.height);
+    return { text: `Resized automation window to ${args.width}x${args.height}` };
+  }
   requirePageBacked(s, "browser_resize");
   if (s.type === "real-chrome") {
     throw new Error(
@@ -1000,7 +1149,7 @@ export async function browserConsoleMessages(args: {
   clear?: boolean;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  if (s.type === "tauri" || s.type === "firefox-ext") {
+  if (s.type === "tauri" || s.type === "firefox-ext" || s.type === "real-safari") {
     throw new Error(`browser_console_messages is not supported for ${s.type} sessions`);
   }
   const messages = [...s.consoleMessages];
@@ -1019,7 +1168,7 @@ export async function browserNetworkRequests(args: {
   clear?: boolean;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  if (s.type === "tauri" || s.type === "firefox-ext") {
+  if (s.type === "tauri" || s.type === "firefox-ext" || s.type === "real-safari") {
     throw new Error(`browser_network_requests is not supported for ${s.type} sessions`);
   }
   const requests = [...s.networkRequests];
@@ -1107,6 +1256,14 @@ export async function browserTabs(args: {
   const rf = realFirefoxSession(s);
   if (rf) {
     const res = await rf.tabs({ action: args.action, index: args.index, url: args.url });
+    if (args.action && args.action !== "list") {
+      s.refMap = {};
+    }
+    return res;
+  }
+  const rs = realSafariSession(s);
+  if (rs) {
+    const res = await rs.tabs({ action: args.action, index: args.index, url: args.url });
     if (args.action && args.action !== "list") {
       s.refMap = {};
     }

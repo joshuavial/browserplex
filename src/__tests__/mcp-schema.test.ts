@@ -24,6 +24,7 @@ describe('MCP session_create schema', () => {
   it('exposes real-firefox and real-chrome options, browser_text, and browser_scroll', () => {
     expect(serverSource).toContain('"real-firefox"');
     expect(serverSource).toContain('"real-chrome"');
+    expect(serverSource).toContain('"real-safari"');
     expect(serverSource).toContain('remoteDebuggingPort: z.number().optional()');
     expect(serverSource).toContain('firefoxProfile: z.string().optional()');
     expect(serverSource).toContain('chromeUserDataDir: z.string().optional()');

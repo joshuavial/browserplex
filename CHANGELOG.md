@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Added
+- **`real-safari` session type (`bp session create <name> --browser real-safari` / MCP `type="real-safari"`):**
+  starts `/usr/bin/safaridriver` on `127.0.0.1` and drives the isolated Safari automation window over W3C WebDriver.
+  bp does not run `safaridriver --enable`, does not change Allow Remote Automation, and does not attach to your
+  Safari profile. `storage save`/`load` are rejected. Closing the session deletes the WebDriver session and signals
+  only the safaridriver process bp spawned. See `docs/real-safari.md`.
 - **`real-chrome` session type (`bp session create <name> --browser real-chrome` / MCP `type="real-chrome"`):**
   attaches to a running Google Chrome instance on `127.0.0.1` over CDP via `DevToolsActivePort` (written by
   Chrome 144+'s `chrome://inspect/#remote-debugging` toggle) or `--remote-debugging-port`, opens `bp`'s tabs
