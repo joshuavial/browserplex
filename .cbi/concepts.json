@@ -232,13 +232,16 @@
         {
           "id": "signing-tests",
           "name": "Offline signing verification",
-          "summary": "Verifies signing with fake signers and the installed pinned dependency against a loopback mock, auditing argv, scoped ps, output and artifacts. Runs full repository QA with isolated state and headless or hidden test apps.",
+          "summary": "Verifies signing with fake signers and the pinned web-ext dependency against a loopback mock, with no real AMO signing or Firefox acceptance. Includes the private-runtime full gate and a Darwin mock-only Electron 42.3.0 probe: a read-only metadata observer samples through shutdown, the renderer is timer-polled with a loaded-Mac startup allowance, and encryption checks are synthetic.",
           "role": "core",
           "files": [
             "scripts/sign-firefox.node-tests.mjs",
             "scripts/check-signing-preparation.sh",
             "scripts/qa-firefox-signing.mjs",
-            "scripts/qa-repository.mjs"
+            "scripts/qa-repository.mjs",
+            "scripts/electron-test-runtime.mjs",
+            "scripts/qa-electron-isolation.mjs",
+            "tools/qa/electron-dialog-observer.c"
           ],
           "entry": false
         }
@@ -281,7 +284,7 @@
         {
           "id": "guidance",
           "name": "Usage and development guidance",
-          "summary": "Documents browser backends, CLI/MCP usage, extension installation and signing preparation alongside plans and verification records.",
+          "summary": "Documents browser backends, CLI/MCP usage, extension installation and signing preparation alongside plans and verification records. Includes the Electron QA credential-dialog incident, covering mock-only pinned Electron, a read-only metadata observer through shutdown, and no real signing or Firefox acceptance.",
           "role": "app",
           "files": [
             "CHANGELOG.md",
@@ -289,6 +292,7 @@
             "docs/firefox-ext-acceptance.md",
             "docs/firefox-ext.md",
             "docs/firefox-signing.md",
+            "docs/qa-electron-keychain-incident.md",
             "docs/plans/bp-cli.md",
             "docs/plans/process/browserplex-2mv-DOCS.md",
             "docs/plans/process/browserplex-2mv-PLAN.md",
