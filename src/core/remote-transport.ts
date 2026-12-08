@@ -19,6 +19,12 @@ export interface OwnedLoopbackForwardRequest {
    * The parent environment is not inherited.
    */
   extraEnv?: Record<string, string>;
+  /**
+   * Readiness probe for 127.0.0.1:localPort. Tests may replace it.
+   * The default connects to that literal address. A result that arrives at or
+   * after startupTimeoutMs is a timeout, not readiness.
+   */
+  probe?: (port: number) => Promise<boolean>;
 }
 
 export interface OwnedLoopbackForward {
@@ -238,6 +244,9 @@ export async function startOwnedLoopbackForward(
   if (request.signal !== undefined && typeof request.signal.aborted !== "boolean") {
     throw new Error("signal must be an AbortSignal");
   }
+  if (request.probe !== undefined && typeof request.probe !== "function") {
+    throw new Error("probe must be a function");
+  }
   const env = childEnvironment(request.extraEnv);
   if (request.signal?.aborted) throw new Error(CANCELLED);
   if (await canConnect(localPort)) {
@@ -258,8 +267,10 @@ export async function startOwnedLoopbackForward(
     throw new Error(`owned ssh forward failed to start${owned.detail() ? `: ${owned.detail()}` : ""}`);
   }
 
+  const probe = request.probe ?? canConnect;
   try {
     const deadline = Date.now() + startupTimeoutMs;
+    let ready = false;
     while (Date.now() < deadline) {
       if (request.signal?.aborted) throw new Error(CANCELLED);
       if (owned.exited) {
@@ -267,18 +278,23 @@ export async function startOwnedLoopbackForward(
           `owned ssh forward exited before 127.0.0.1:${localPort} was accepting (${owned.detail() || "no status"})`,
         );
       }
-      if (await canConnect(localPort)) {
-        if (request.signal?.aborted) throw new Error(CANCELLED);
-        if (owned.exited) {
-          throw new Error(
-            `owned ssh forward exited before it was connected (${owned.detail() || "no status"})`,
-          );
-        }
+      const open = await probe(localPort);
+      if (request.signal?.aborted) throw new Error(CANCELLED);
+      if (owned.exited) {
+        throw new Error(
+          `owned ssh forward exited before it was connected (${owned.detail() || "no status"})`,
+        );
+      }
+      if (Date.now() >= deadline) break;
+      if (open) {
+        ready = true;
         break;
       }
-      await sleep(20, request.signal);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await sleep(Math.min(20, remaining), request.signal);
     }
-    if (owned.exited || !(await canConnect(localPort))) {
+    if (!ready) {
       if (request.signal?.aborted) throw new Error(CANCELLED);
       if (owned.exited) {
         throw new Error(
@@ -289,15 +305,15 @@ export async function startOwnedLoopbackForward(
         `owned ssh forward timed out before 127.0.0.1:${localPort} accepted a connection`,
       );
     }
+    if (request.signal?.aborted) throw new Error(CANCELLED);
+    if (owned.exited) {
+      throw new Error(
+        `owned ssh forward exited before it was connected (${owned.detail() || "no status"})`,
+      );
+    }
   } catch (error) {
     await owned.stop();
     throw error;
-  }
-
-  if (owned.exited) {
-    throw new Error(
-      `owned ssh forward exited before it was connected (${owned.detail() || "no status"})`,
-    );
   }
 
   return {

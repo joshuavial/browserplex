@@ -22,7 +22,7 @@ The SSH destination is one token: a hostname or `user@host`, using letters, digi
 
 `BatchMode=yes` only tells SSH to fail instead of prompting. It does not stop SSH from reading a config file, an agent socket, or default keys. The module puts no identity file, password, or key material in argv, the handle, or error text. Stderr that contains a private-key banner is dropped from the error. The child environment is `PATH` plus an explicit `extraEnv` map. The parent environment is not copied.
 
-If `127.0.0.1:localPort` is already accepting, the module throws and does not spawn. If the child exits, the timer fires, or the abort signal fires before the local port accepts, the module signals that child and throws. It does not return a handle for a dead child. `connected()` becomes false when that child exits later. `close()` sends `SIGTERM`, then `SIGKILL` if needed, and only to the pid it spawned. Pid 0 and pid 1 are never signalled.
+If `127.0.0.1:localPort` is already accepting, the module throws and does not spawn. If the child exits, the timer fires, or the abort signal fires before the local port accepts, the module signals that child and throws. A probe that finishes at or after `startupTimeoutMs` is a timeout even when the port is open by then. The module does not return a handle for a dead or late child. `connected()` becomes false when that child exits later. `close()` sends `SIGTERM`, then `SIGKILL` if needed, and only to the pid it spawned. Pid 0 and pid 1 are never signalled.
 
 ## What this does not do
 

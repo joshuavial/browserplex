@@ -254,6 +254,21 @@ describe("owned loopback forward", () => {
     expect(pidAlive(decoy.pid)).toBe(true);
   });
 
+  it("rejects a readiness probe that completes after the startup deadline", async () => {
+    const fake = await fakeDir();
+    const decoy = startDecoy();
+    const spec = await request(fake, { startupTimeoutMs: 150 });
+    spec.extraEnv = { ...spec.extraEnv, FAKE_SSH_MODE: "timeout" };
+    spec.probe = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return true;
+    };
+    await expect(startOwnedLoopbackForward(spec)).rejects.toThrow(/timed out/);
+    const pid = Number(await readFile(fake.pidFile, "utf8"));
+    expect(pidAlive(pid)).toBe(false);
+    expect(pidAlive(decoy.pid)).toBe(true);
+  });
+
   it("cancels startup and stops only the owned child", async () => {
     const fake = await fakeDir();
     const decoy = startDecoy();

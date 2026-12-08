@@ -40,7 +40,7 @@ Startup:
 
 1. If `127.0.0.1:localPort` is already accepting, throw and do not spawn.
 2. Spawn the given executable. Remember only that child pid.
-3. Resolve when that child is still alive and `127.0.0.1:localPort` accepts a connection.
+3. Resolve when that child is still alive and `127.0.0.1:localPort` accepted a connection before `startupTimeoutMs`. A probe that finishes at or after the deadline is a timeout, including one that was already in flight.
 4. If the child exits, the timer fires, or the signal aborts: signal only that child (`SIGTERM`, then `SIGKILL` if it is still alive), then throw. Do not return a handle.
 
 The handle reports `connected() === false` after the owned child exits, including an exit that happens after a successful start. `close()` is idempotent and signals only that child. Pid 0 and 1 are never signalled.
