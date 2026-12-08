@@ -1,5 +1,5 @@
 {
-  "summary": "Browserplex provides a bp CLI and MCP stdio server for named browser and app automation sessions, backed by shared actions and a persistent local daemon. It supports isolated engines, attached browsers, a Firefox native-messaging extension, an owned safaridriver session, and explicit remote-edge and remote-chrome SSH loopbacks that do not start a browser or attach local Chrome.",
+  "summary": "Browserplex provides a bp CLI and MCP stdio server for named browser and app automation sessions, backed by shared actions and a persistent local daemon. It supports isolated engines, attached browsers, a Firefox native-messaging extension, an owned safaridriver session, and explicit remote-edge, remote-chrome, and remote-firefox SSH loopbacks. A lost remote-firefox forward makes session destroy report cleanup uncertainty. A mock is not Windows acceptance.",
   "concepts": [
     {
       "id": "interfaces",
@@ -22,7 +22,7 @@
         {
           "id": "daemon",
           "name": "Session daemon and IPC",
-          "summary": "Owns long-lived browser sessions behind a Unix socket with request framing, client correlation and idle shutdown. The reaper does not ledger Firefox, Safari, or remote-edge forward pids.",
+          "summary": "Owns long-lived browser sessions behind a Unix socket with request framing, client correlation and idle shutdown. The reaper does not ledger Firefox, Safari, or remote Edge, Chrome, or Firefox forward pids.",
           "role": "service",
           "files": [
             "src/daemon/client.ts",
@@ -70,7 +70,7 @@
         {
           "id": "sessions",
           "name": "Named sessions",
-          "summary": "Creates, tracks and destroys browser/app sessions and their activity and event buffers.",
+          "summary": "Creates, tracks and destroys browser and app sessions and their activity buffers. Destroying remote-firefox removes the session and rethrows cleanup uncertainty instead of reporting success.",
           "role": "core",
           "files": [
             "src/core/sessions.ts",
@@ -125,7 +125,7 @@
             {
               "id": "bidi",
               "name": "Firefox BiDi adapter",
-              "summary": "Discovers loopback BiDi endpoints, supports explicit targeted relaunch/restoration and restricts tab ownership.",
+              "summary": "Discovers loopback BiDi endpoints for local Firefox and keeps relaunch and protectedRealFirefoxPids on connectRealFirefox. connectAttachedFirefox opens only ws://127.0.0.1:<port>/session and does not register moz:processID unless the caller supplies onPid.",
               "role": "service",
               "files": [
                 "src/core/real-firefox.ts"
@@ -185,6 +185,15 @@
               "files": [
                 "src/core/remote-chrome.ts"
               ]
+            },
+            {
+              "id": "remote-firefox",
+              "name": "Remote Firefox session",
+              "summary": "Starts an owned SSH loopback from an explicit executable, host, and ports, then attaches to Firefox BiDi at ws://127.0.0.1:<localPort>/session. It protects only that forward pid, never moz:processID. Close ends the BiDi session and then the forward. Session destroy returns cleanup uncertainty instead of success. File upload is unsupported. A mock run is not Windows acceptance.",
+              "role": "service",
+              "files": [
+                "src/core/remote-firefox.ts"
+              ]
             }
           ]
         }
@@ -209,7 +218,7 @@
         {
           "id": "unit-tests",
           "name": "Unit and protocol tests",
-          "summary": "Exercises command/schema contracts, framing and adapters with mocks and local protocol fixtures. The reaper suite creates synthetic processes. Remote Edge, remote Chrome, and the loopback forward use a fake executable and synthetic 127.0.0.1 CDP.",
+          "summary": "Exercises command/schema contracts, framing and adapters with mocks and local protocol fixtures. The reaper suite creates synthetic processes. Remote Edge, remote Chrome, remote Firefox, and the loopback forward use a fake executable and synthetic 127.0.0.1 listeners.",
           "role": "core",
           "files": [
             "src/__tests__/commands.test.ts",
@@ -224,7 +233,8 @@
             "src/__tests__/remote-transport.test.ts",
             "src/__tests__/tauri.test.ts",
             "vitest.config.ts",
-            "src/__tests__/remote-chrome.test.ts"
+            "src/__tests__/remote-chrome.test.ts",
+            "src/__tests__/remote-firefox.test.ts"
           ],
           "entry": false
         },
@@ -336,7 +346,7 @@
         {
           "id": "guidance",
           "name": "Usage and development guidance",
-          "summary": "Documents browser backends, CLI/MCP usage, extension installation and signing preparation alongside plans and verification records. Includes the Electron QA credential-dialog incident, covering mock-only pinned Electron, a read-only metadata observer through shutdown, and no real signing or Firefox acceptance. docs/real-firefox.md records background-tab UI limits for file selection, with primary Firefox 161.0.1 sources for the OS-certificate, enterprise-root and NSS nocertdb startup boundary.",
+          "summary": "Documents browser backends, CLI/MCP usage, extension installation and signing preparation alongside plans and verification records. Includes the Electron QA credential-dialog incident, covering mock-only pinned Electron, a read-only metadata observer through shutdown, and no real signing or Firefox acceptance. docs/real-firefox.md records background-tab UI limits for file selection, with primary Firefox 161.0.1 sources for the OS-certificate, enterprise-root and NSS nocertdb startup boundary. docs/remote-firefox.md and the 3g4.4 plan describe the attach-only remote Firefox session.",
           "role": "app",
           "files": [
             "CHANGELOG.md",
@@ -377,7 +387,9 @@
             "docs/real-firefox.md",
             "docs/real-safari.md",
             "docs/tauri.md",
-            "docs/windows-transport.md"
+            "docs/windows-transport.md",
+            "docs/remote-firefox.md",
+            "docs/plans/process/browserplex-3g4.4-PLAN.md"
           ]
         }
       ]
@@ -927,6 +939,41 @@
       "from": "unit-tests",
       "to": "remote-chrome",
       "label": "tests remote-chrome with a fake executable and synthetic CDP"
+    },
+    {
+      "from": "sessions",
+      "to": "remote-firefox",
+      "label": "starts a remote-firefox session"
+    },
+    {
+      "from": "contracts",
+      "to": "remote-firefox",
+      "label": "uses the remote-firefox session types"
+    },
+    {
+      "from": "daemon",
+      "to": "remote-firefox",
+      "label": "skips ledgering a remote-firefox forward"
+    },
+    {
+      "from": "remote-firefox",
+      "to": "loopback-forward",
+      "label": "starts the owned forward and protects only that pid"
+    },
+    {
+      "from": "remote-firefox",
+      "to": "bidi",
+      "label": "attaches through the Firefox BiDi session"
+    },
+    {
+      "from": "remote-firefox",
+      "to": "contracts",
+      "label": "uses Runtime and contracts"
+    },
+    {
+      "from": "unit-tests",
+      "to": "remote-firefox",
+      "label": "tests remote-firefox with a fake executable and synthetic BiDi"
     }
   ]
 }

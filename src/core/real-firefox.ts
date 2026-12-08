@@ -1387,35 +1387,63 @@ interface PendingCommand {
   resolve: (result: Record<string, unknown>) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+  method: string;
 }
 
-async function openBidiSocket(wsUrl: string, timeoutMs = 5_000): Promise<WebSocket> {
-  const validated = validateLoopbackWsUrl(wsUrl);
+async function openBidiSocket(wsUrl: string, timeoutMs = 5_000, signal?: AbortSignal, waitForClose = false): Promise<WebSocket> {
+  if (signal?.aborted) throw new Error("Firefox BiDi attach cancelled");
+  // Attach-only callers have already validated the exact literal URL, including port 80
+  // (URL.port normalizes that default port away in the legacy local validator).
+  const validated = waitForClose ? wsUrl : validateLoopbackWsUrl(wsUrl);
   const ws = new WebSocket(validated);
   await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      try {
-        ws.close();
-      } catch {
-        // Ignore close error
-      }
-      reject(new Error(`Timed out connecting to ${validated}`));
-    }, timeoutMs);
-
-    const onOpen = () => {
-      clearTimeout(timer);
-      ws.removeEventListener("error", onError);
-      resolve();
-    };
-    const onError = () => {
+    const cleanup = () => {
       clearTimeout(timer);
       ws.removeEventListener("open", onOpen);
-      reject(new Error(`Could not connect to ${validated}`));
+      ws.removeEventListener("error", onError);
+      ws.removeEventListener("close", onError);
+      signal?.removeEventListener("abort", onAbort);
     };
+    const fail = (error: Error) => {
+      cleanup();
+      if (waitForClose) {
+        void closeAttachedSocket(ws).then(() => reject(error), () => reject(
+          new Error(`${error.message}; Firefox BiDi socket closure could not be confirmed`, { cause: error }),
+        ));
+      } else {
+        try { ws.close(); } catch { /* socket may still be connecting */ }
+        reject(error);
+      }
+    };
+    const timer = setTimeout(() => fail(new Error(`Timed out connecting to ${validated}`)), timeoutMs);
+    const onOpen = () => { cleanup(); resolve(); };
+    const onError = () => fail(new Error(`Could not connect to ${validated}`));
+    const onAbort = () => fail(new Error("Firefox BiDi attach cancelled"));
     ws.addEventListener("open", onOpen, { once: true });
     ws.addEventListener("error", onError, { once: true });
+    ws.addEventListener("close", onError, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
   });
   return ws;
+}
+
+/** Wait for remote socket shutdown before its forward can be released. */
+async function closeAttachedSocket(ws: WebSocket): Promise<void> {
+  if (ws.readyState === 3) return;
+  await new Promise<void>((resolve, reject) => {
+    const finish = () => { clearTimeout(timer); ws.removeEventListener("close", finish); resolve(); };
+    const timer = setTimeout(() => {
+      ws.removeEventListener("close", finish);
+      reject(new Error("Firefox BiDi socket closure could not be confirmed"));
+    }, 1_000);
+    ws.addEventListener("close", finish, { once: true });
+    try { ws.close(); } catch (err) {
+      clearTimeout(timer);
+      ws.removeEventListener("close", finish);
+      reject(err);
+    }
+  });
 }
 
 function buildMissingPortError(sessionName: string, firefoxRunning: boolean, firefoxApp: string): Error {
@@ -1819,15 +1847,73 @@ export async function connectRealFirefox(
       );
     }
   }
+  return createBidiSession(ws, wsUrl, buffers, {
+    startupTimeoutMs,
+    releaseRelaunch,
+    onPid(pid) { protectedRealFirefoxPids.add(pid); firefoxPid = pid; },
+  });
+}
+
+export interface AttachedFirefoxOptions {
+  /** Exact literal loopback /session endpoint; no discovery or local lifecycle ownership. */
+  wsUrl: string;
+  startupTimeoutMs?: number;
+  /** Cancels startup; already dispatched creates drain within the startup budget. */
+  signal?: AbortSignal;
+}
+
+type FirefoxBuffers = { consoleMessages: ConsoleMessage[]; networkRequests: NetworkRequest[] };
+
+/** Attach-only reuse seam for an explicitly forwarded BiDi endpoint. Never inspects local Firefox. */
+export async function connectAttachedFirefox(
+  options: AttachedFirefoxOptions,
+  buffers?: FirefoxBuffers,
+): Promise<RealFirefoxSession> {
+  const timeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000) {
+    throw new Error("startupTimeoutMs must be an integer from 1 to 120000");
+  }
+  // Compare the literal URL as well as parsing it: no userinfo, alternate paths or fallback endpoints.
+  const match = /^ws:\/\/127\.0\.0\.1:([0-9]+)\/session$/.exec(options.wsUrl);
+  if (!match || Number(match[1]) < 1 || Number(match[1]) > 65535) {
+    throw new Error("Firefox attach requires ws://127.0.0.1:<port>/session");
+  }
+  const deadline = Date.now() + timeoutMs;
+  const ws = await openBidiSocket(options.wsUrl, timeoutMs, options.signal, true);
+  return createBidiSession(ws, options.wsUrl, buffers, {
+    startupTimeoutMs: timeoutMs,
+    deadline,
+    signal: options.signal,
+    strict: true,
+    releaseRelaunch: async () => {},
+  });
+}
+
+async function createBidiSession(
+  ws: WebSocket,
+  wsUrl: string,
+  buffers: FirefoxBuffers | undefined,
+  lifecycle: {
+    startupTimeoutMs: number;
+    releaseRelaunch: () => Promise<void>;
+    onPid?: (pid: number) => void;
+    strict?: boolean;
+    deadline?: number;
+    signal?: AbortSignal;
+  },
+): Promise<RealFirefoxSession> {
+  const { startupTimeoutMs, releaseRelaunch } = lifecycle;
   let nextId = 1;
   const pending = new Map<number, PendingCommand>();
   const ownedContexts = new Set<string>();
   const pendingTabCreates = new Set<Promise<void>>();
+  const pendingContextCloses = new Map<string, Promise<void>>();
   let activeContext = "";
   let activeUrl = "about:blank";
   let closing = false;
   let closed = false;
   let closePromise: Promise<void> | null = null;
+  let remoteOwnershipUncertain = false;
 
   const consoleMessages = buffers?.consoleMessages ?? [];
   const networkRequests = buffers?.networkRequests ?? [];
@@ -1836,6 +1922,7 @@ export async function connectRealFirefox(
     for (const [id, waiter] of pending.entries()) {
       pending.delete(id);
       clearTimeout(waiter.timer);
+      if (waiter.method === "session.new" || waiter.method === "browsingContext.create") remoteOwnershipUncertain = true;
       waiter.reject(reason);
     }
   };
@@ -1946,10 +2033,17 @@ export async function connectRealFirefox(
       const id = nextId++;
       const timer = setTimeout(() => {
         pending.delete(id);
+        if (method === "session.new" || method === "browsingContext.create") remoteOwnershipUncertain = true;
         reject(new Error(`Timed out after ${timeoutMs}ms waiting for BiDi ${method}`));
       }, timeoutMs);
-      pending.set(id, { resolve, reject, timer });
-      ws.send(JSON.stringify({ id, method, params }));
+      pending.set(id, { resolve, reject, timer, method });
+      try {
+        ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        pending.delete(id);
+        clearTimeout(timer);
+        reject(err);
+      }
     });
   }
 
@@ -1973,6 +2067,10 @@ export async function connectRealFirefox(
     const op = (async () => {
       const created = await sendInternal("browsingContext.create", { type: "tab", background: true }, timeoutMs);
       const ctx = typeof created.context === "string" ? created.context : "";
+      if (lifecycle.strict && !ctx.trim()) {
+        remoteOwnershipUncertain = true;
+        throw new Error("Firefox browsingContext.create did not return a valid context id");
+      }
       if (ctx) {
         ownedContexts.add(ctx);
         createdCtx = ctx;
@@ -1993,66 +2091,87 @@ export async function connectRealFirefox(
     return createdCtx;
   }
 
-  async function subscribeOwnedContext(context: string): Promise<void> {
-    await send("session.subscribe", {
-      events: [
-        "log.entryAdded",
-        "network.beforeRequestSent",
-        "network.responseCompleted",
-        "browsingContext.domContentLoaded",
-        "browsingContext.fragmentNavigated",
-        "browsingContext.contextDestroyed",
-      ],
-      contexts: [context],
-    }).catch(() => {
-      // Minimal fake BiDi servers in unit tests may omit session.subscribe
+  async function closeOwnedContext(context: string, timeoutMs: number): Promise<void> {
+    const pendingClose = pendingContextCloses.get(context);
+    if (pendingClose) return pendingClose;
+    const op = sendInternal("browsingContext.close", { context }, timeoutMs).then(() => {
+      ownedContexts.delete(context);
     });
+    pendingContextCloses.set(context, op);
+    try { await op; } finally { pendingContextCloses.delete(context); }
+  }
+
+  async function subscribeOwnedContext(context: string, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS): Promise<void> {
+    try {
+      await send("session.subscribe", {
+        events: [
+          "log.entryAdded",
+          "network.beforeRequestSent",
+          "network.responseCompleted",
+          "browsingContext.domContentLoaded",
+          "browsingContext.fragmentNavigated",
+          "browsingContext.contextDestroyed",
+        ],
+        contexts: [context],
+      }, timeoutMs);
+    } catch (err) {
+      // Preserve the existing local compatibility behavior; forwarded attachment requires subscriptions.
+      if (lifecycle.strict) throw err;
+    }
   }
 
   const handshakeTimeoutMs = Math.max(DEFAULT_COMMAND_TIMEOUT_MS, startupTimeoutMs);
+  const startupBudget = () => {
+    if (lifecycle.signal?.aborted) throw new Error("Firefox BiDi attach cancelled");
+    if (lifecycle.deadline !== undefined) {
+      const remaining = lifecycle.deadline - Date.now();
+      if (remaining <= 0) throw new Error("Firefox BiDi attach startup timed out");
+      return remaining;
+    }
+    return handshakeTimeoutMs;
+  };
   let sessionId = "";
+  let sessionCreated = false;
   try {
-    const newSession = await sendInternal("session.new", { capabilities: {} }, handshakeTimeoutMs);
+    const newSession = await sendInternal("session.new", { capabilities: {} }, startupBudget());
+    sessionCreated = true;
     sessionId = typeof newSession.sessionId === "string" ? newSession.sessionId : "";
+    if (lifecycle.strict && !sessionId.trim()) {
+      throw new Error("Firefox session.new did not return a valid session id");
+    }
     const caps = newSession.capabilities as Record<string, unknown> | undefined;
     const mozPid = Number(caps?.["moz:processID"]);
-    if (Number.isInteger(mozPid) && mozPid > 0) {
-      protectedRealFirefoxPids.add(mozPid);
-      firefoxPid = mozPid;
-    }
+    if (Number.isInteger(mozPid) && mozPid > 0) lifecycle.onPid?.(mozPid);
 
-    // Open a dedicated background tab so bp never overwrites or steals focus from the user's current tab.
-    const ctx = await createOwnedBackgroundTab(handshakeTimeoutMs);
+    const ctx = await createOwnedBackgroundTab(startupBudget());
     activeContext = ctx;
-    await subscribeOwnedContext(ctx);
+    await subscribeOwnedContext(ctx, lifecycle.strict ? startupBudget() : DEFAULT_COMMAND_TIMEOUT_MS);
+    if (lifecycle.strict) startupBudget();
   } catch (err) {
-    try {
-      for (const ctx of ownedContexts) {
-        await sendInternal("browsingContext.close", { context: ctx }, 2_000).catch(() => {});
-      }
-      if (sessionId) await sendInternal("session.end", {}, 2_000).catch(() => {});
-      ws.close();
-    } catch {
-      // Ignore cleanup errors
+    const cleanupErrors: unknown[] = [];
+    for (const ctx of ownedContexts) {
+      await closeOwnedContext(ctx, 2_000).catch((e) => cleanupErrors.push(e));
     }
-    const restoreErr = await releaseRelaunch().then(
-      () => null,
-      (e: unknown) => e,
-    );
+    if (sessionId || (lifecycle.strict && sessionCreated)) {
+      await sendInternal("session.end", {}, 2_000).catch((e) => cleanupErrors.push(e));
+    }
+    try {
+      if (lifecycle.strict) await closeAttachedSocket(ws);
+      else ws.close();
+    } catch (e) { cleanupErrors.push(e); }
+    const restoreErr = await releaseRelaunch().then(() => null, (e: unknown) => e);
     if (restoreErr) {
-      // Firefox may still be in robot mode with no session left to destroy: say so to the caller.
       throw new RealFirefoxRestoreError(
         `${err instanceof Error ? err.message : String(err)}; ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
       );
     }
+    if (lifecycle.strict && (cleanupErrors.length || remoteOwnershipUncertain)) {
+      throw new Error(`${err instanceof Error ? err.message : String(err)}; remote Firefox cleanup could not be confirmed`, { cause: err });
+    }
     throw err;
   }
 
-  /**
-   * browserplex-7i1: never leave the user's Firefox in remote (robot) mode. When the last bp session on a
-   * Firefox that bp itself relaunched with --remote-debugging-port closes, quit it gracefully and, if it
-   * was running before, start it again normally (no port) with its session restored.
-   */
+  /** Run an operation in the selected context through the existing BiDi proxy. */
   async function callInPage<T>(
     targetCtx: string,
     functionDeclaration: string,
@@ -2680,8 +2799,8 @@ export async function connectRealFirefox(
         if (ownedContexts.size <= 1) {
           throw new Error("Cannot close the last bp-owned tab (use session_destroy to close the session)");
         }
-        await send("browsingContext.close", { context: target.context });
-        ownedContexts.delete(target.context);
+        if (closing || closed) throw new Error("WebDriver BiDi session is closing");
+        await closeOwnedContext(target.context, DEFAULT_COMMAND_TIMEOUT_MS);
         if (activeContext === target.context) {
           const nextCtx = ownedContexts.values().next().value!;
           activeContext = nextCtx;
@@ -2699,24 +2818,24 @@ export async function connectRealFirefox(
       closePromise = (async () => {
         if (closed) {
           await releaseRelaunch();
+          if (lifecycle.strict) throw new Error("Remote Firefox transport lost; remote context/session cleanup could not be confirmed");
           return;
         }
-        // Drain any already-dispatched browsingContext.create calls so their context IDs land in
-        // ownedContexts before we snapshot and close them.
-        if (pendingTabCreates.size > 0) {
-          await Promise.allSettled(Array.from(pendingTabCreates));
+        // Drain dispatched ownership changes before choosing the contexts to close.
+        await Promise.allSettled([...pendingTabCreates, ...pendingContextCloses.values()]);
+        const cleanupErrors: unknown[] = [];
+        for (const ctx of Array.from(ownedContexts)) {
+          await closeOwnedContext(ctx, 5_000).catch((e) => cleanupErrors.push(e));
         }
-        const toClose = Array.from(ownedContexts);
-        ownedContexts.clear();
-        for (const ctx of toClose) {
-          await sendInternal("browsingContext.close", { context: ctx }, 5_000).catch(() => {});
-        }
-        await sendInternal("session.end", {}, 5_000).catch(() => {});
+        await sendInternal("session.end", {}, 5_000).catch((e) => cleanupErrors.push(e));
         closed = true;
+        if (!lifecycle.strict) ownedContexts.clear();
         try {
-          ws.close();
-        } catch {
-          // Ignore close error
+          if (lifecycle.strict) await closeAttachedSocket(ws);
+          else ws.close();
+        } catch (e) { cleanupErrors.push(e); }
+        if (lifecycle.strict && (cleanupErrors.length || remoteOwnershipUncertain)) {
+          throw new Error("Remote Firefox context/session cleanup could not be confirmed", { cause: cleanupErrors[0] });
         }
         await releaseRelaunch();
       })();

@@ -27,6 +27,7 @@ describe('MCP session_create schema', () => {
     expect(serverSource).toContain('"real-safari"');
     expect(serverSource).toContain('"remote-edge"');
     expect(serverSource).toContain('"remote-chrome"');
+    expect(serverSource).toContain('"remote-firefox"');
     expect(serverSource).toContain('sshPath: z.string().optional()');
     expect(serverSource).toContain('transportHost: z.string().optional()');
     expect(serverSource).toContain('remotePort: z.number().optional()');

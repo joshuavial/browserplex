@@ -49,7 +49,7 @@ function tauriSession(s: BrowserSession) {
 
 /** Driver for the user's own Firefox: real-firefox (WebDriver BiDi) or firefox-ext (bp WebExtension). */
 function realFirefoxSession(s: BrowserSession) {
-  return s.type === "real-firefox" || s.type === "firefox-ext" ? s.realFirefox : undefined;
+  return s.type === "real-firefox" || s.type === "firefox-ext" || s.type === "remote-firefox" ? s.realFirefox : undefined;
 }
 
 function realChromeSession(s: BrowserSession) {
@@ -76,7 +76,7 @@ function requirePageBacked(s: BrowserSession, action: string): void {
   if (s.type === "tauri") {
     throw new Error(`${action} is not supported for tauri sessions`);
   }
-  if (s.type === "real-firefox" || s.type === "firefox-ext" || s.type === "real-safari") {
+  if (s.type === "real-firefox" || s.type === "firefox-ext" || s.type === "real-safari" || s.type === "remote-firefox") {
     throw new Error(`${action} is not supported for ${s.type} sessions`);
   }
 }
@@ -215,13 +215,14 @@ export async function sessionCreate(args: {
     browserType === "real-chrome" ||
     browserType === "remote-edge" ||
     browserType === "remote-chrome" ||
+    browserType === "remote-firefox" ||
     browserType === "real-safari" ||
     browserType === "firefox-ext"
       ? false
       : resolveHeadless(args);
   const transportRequested = args.sshPath !== undefined || args.transportHost !== undefined
     || args.remotePort !== undefined || args.localPort !== undefined;
-  if (browserType === "remote-edge" || browserType === "remote-chrome") {
+  if (browserType === "remote-edge" || browserType === "remote-chrome" || browserType === "remote-firefox") {
     if (!args.sshPath || !args.transportHost || args.remotePort === undefined || args.localPort === undefined) {
       throw new Error(`${browserType} requires --ssh-path, --transport-host, --remote-port, and --local-port`);
     }
@@ -229,7 +230,7 @@ export async function sessionCreate(args: {
       throw new Error(`${browserType} does not read a local profile, attach to local Chrome, or relaunch a browser`);
     }
   } else if (transportRequested) {
-    throw new Error("ssh transport flags are only valid for --browser remote-edge or --browser remote-chrome");
+    throw new Error("ssh transport flags are only valid for --browser remote-edge, --browser remote-chrome, or --browser remote-firefox");
   }
   const launch =
     browserType === "chromium"
@@ -264,7 +265,7 @@ export async function sessionCreate(args: {
           wsUrl: args.wsUrl,
           startupTimeoutMs: args.startupTimeoutMs,
         }
-      : browserType === "remote-edge" || browserType === "remote-chrome"
+      : browserType === "remote-edge" || browserType === "remote-chrome" || browserType === "remote-firefox"
       ? {
           sshPath: args.sshPath!,
           host: args.transportHost!,
@@ -290,7 +291,7 @@ export async function sessionCreate(args: {
       data: { name: args.name, type: browserType },
     };
   }
-  if (created.realFirefox?.kind === "real-firefox") {
+  if (browserType === "real-firefox" && created.realFirefox?.kind === "real-firefox") {
     return {
       text:
         `Created real-firefox session '${args.name}' (attached to ${created.realFirefox.wsUrl})\n` +
@@ -318,6 +319,12 @@ export async function sessionCreate(args: {
     return {
       text: `Created remote-edge session '${args.name}' (CDP at ${created.remoteEdge.localWsUrl}). This mock path is not Windows acceptance.`,
       data: { name: args.name, type: browserType, wsUrl: created.remoteEdge.localWsUrl },
+    };
+  }
+  if (browserType === "remote-firefox" && created.remoteFirefox) {
+    return {
+      text: `Created remote-firefox session '${args.name}' (BiDi at ${created.remoteFirefox.localWsUrl}). This mock path is not Windows acceptance.`,
+      data: { name: args.name, type: browserType, wsUrl: created.remoteFirefox.localWsUrl },
     };
   }
   if (browserType === "remote-chrome" && created.remoteChrome) {
@@ -363,7 +370,7 @@ export async function storageSave(args: {
   name?: string;
 }): Promise<ActionResult> {
   const s = sessionManager.getOrThrow(args.session);
-  if (s.type === "real-firefox" || s.type === "real-chrome" || s.type === "real-safari" || s.type === "firefox-ext" || s.type === "remote-edge" || s.type === "remote-chrome") {
+  if (s.type === "real-firefox" || s.type === "real-chrome" || s.type === "real-safari" || s.type === "firefox-ext" || s.type === "remote-edge" || s.type === "remote-chrome" || s.type === "remote-firefox") {
     throw new Error(
       `storage_save is not supported for ${s.type} sessions (${s.type} never exports or stores cookies, storage state, or credentials)`,
     );
@@ -386,7 +393,7 @@ export async function storageLoad(args: {
   if (browserType === "tauri") {
     throw new Error("storage_load is not supported for tauri sessions");
   }
-  if (browserType === "real-firefox" || browserType === "real-chrome" || browserType === "real-safari" || browserType === "firefox-ext" || browserType === "remote-edge" || browserType === "remote-chrome") {
+  if (browserType === "real-firefox" || browserType === "real-chrome" || browserType === "real-safari" || browserType === "firefox-ext" || browserType === "remote-edge" || browserType === "remote-chrome" || browserType === "remote-firefox") {
     throw new Error(
       `storage_load is not supported for ${browserType} sessions (${browserType} never imports or stores cookies, storage state, or credentials)`,
     );
@@ -982,6 +989,9 @@ export async function browserFileUpload(args: {
   const s = sessionManager.getOrThrow(args.session);
   const t = args.timeout ?? 5000;
   const frame = normalizeFrame(args.frame);
+  if (s.type === "remote-firefox") {
+    throw new Error("browser_file_upload is not supported for remote-firefox sessions (no remote file transport)");
+  }
   if (s.type === "real-firefox" && s.realFirefox?.kind === "real-firefox") {
     rejectRealFirefoxFrame(frame);
     await s.realFirefox.upload(args.selector, args.files, s.refMap, t);

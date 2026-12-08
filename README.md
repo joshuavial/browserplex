@@ -116,6 +116,7 @@ the Electron **main** process (the script body receives the Electron module as `
 | `real-safari` | safaridriver (Safari) | Isolated Safari automation window over loopback WebDriver. Not your personal profile |
 | `remote-edge` | Edge CDP over an owned SSH forward | Explicit host, ports, and SSH executable. Does not attach local Chrome, read a profile, or start Edge |
 | `remote-chrome` | Chrome CDP over an owned SSH forward | Same four flags as `remote-edge`. Not `real-chrome`. Does not read a profile, `DevToolsActivePort`, or start Chrome |
+| `remote-firefox` | Firefox BiDi over an owned SSH forward | Same four flags. Not `real-firefox`. Does not discover a local Firefox, read a profile, or upload a file |
 
 ### Driving Electron apps
 
@@ -283,6 +284,20 @@ bp session create chrome --browser remote-chrome \
 ```
 
 Destroy closes only the targets this session opened and the forward it started.
+
+### Remote Firefox (`remote-firefox`)
+
+`bp session create <name> --browser remote-firefox` opens an owned SSH local forward and attaches through it to Firefox BiDi that is already listening on the remote machine's `127.0.0.1`. It is not `real-firefox`. It requires `--ssh-path`, `--transport-host`, `--remote-port`, and `--local-port`. It does not discover a local Firefox, read a profile, or protect a remote `moz:processID`. File upload fails as unsupported. `BatchMode=yes` only refuses prompts. A mock test is not Windows acceptance. See [`docs/windows-transport.md`](docs/windows-transport.md) and [`docs/remote-firefox.md`](docs/remote-firefox.md).
+
+```bash
+bp session create ff --browser remote-firefox \
+  --ssh-path /path/to/ssh \
+  --transport-host ff-host \
+  --remote-port 9222 \
+  --local-port 9333
+```
+
+Destroy closes the BiDi session this adapter opened and the forward it started.
 
 ### Driving Safari (`real-safari`)
 
