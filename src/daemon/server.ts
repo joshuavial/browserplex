@@ -139,7 +139,8 @@ async function handleRequest(line: string): Promise<DaemonResponse> {
       req.args?.type !== "real-chrome" &&
       req.args?.type !== "real-safari" &&
       req.args?.type !== "firefox-ext" &&
-      req.args?.type !== "remote-edge"
+      req.args?.type !== "remote-edge" &&
+      req.args?.type !== "remote-chrome"
     ) {
       await recordChildren();
     }
@@ -279,7 +280,7 @@ const LEDGER = ledgerPath(BASE_DIR);
 let reaping = false;
 let reapTimer: ReturnType<typeof setInterval> | null = null;
 
-/** Firefox, Safari, and remote-edge forward pids bp must not ledger. A ledger kill walks descendants. */
+/** Firefox, Safari, and remote Edge or Chrome forward pids bp must not ledger. A ledger kill walks descendants. */
 function protectedExternalBrowserPids(): Set<number> {
   return new Set([...protectedRealFirefoxPids, ...protectedRealSafariPids, ...protectedRemoteEdgePids]);
 }

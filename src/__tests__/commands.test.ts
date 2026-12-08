@@ -197,6 +197,32 @@ describe('parseCommand: headless/headed flags (gh #1)', () => {
       localPort: 9333,
     });
   });
+
+  it('parses remote-chrome transport options on session create', () => {
+    const create = parseCommand([
+      'session',
+      'create',
+      'chrome',
+      '--browser',
+      'remote-chrome',
+      '--ssh-path',
+      '/tmp/fake-ssh',
+      '--transport-host',
+      'chrome-host',
+      '--remote-port',
+      '9222',
+      '--local-port',
+      '9333',
+    ]);
+    expect(create.args).toMatchObject({
+      name: 'chrome',
+      type: 'remote-chrome',
+      sshPath: '/tmp/fake-ssh',
+      transportHost: 'chrome-host',
+      remotePort: 9222,
+      localPort: 9333,
+    });
+  });
 });
 
 describe('parseCommand: default browser', () => {

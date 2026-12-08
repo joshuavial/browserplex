@@ -1,14 +1,15 @@
 import { chromium, firefox, webkit, _electron, type Browser, type BrowserContext, type Page, type ElectronApplication } from 'playwright';
-import type { BrowserSession, BrowserType, SessionInfo, ConsoleMessage, NetworkRequest, DownloadRecord, ChromiumLaunchOptions, ElectronLaunchOptions, TauriLaunchOptions, RealFirefoxLaunchOptions, RealChromeLaunchOptions, RealSafariLaunchOptions, RemoteEdgeLaunchOptions } from './types.js';
+import type { BrowserSession, BrowserType, SessionInfo, ConsoleMessage, NetworkRequest, DownloadRecord, ChromiumLaunchOptions, ElectronLaunchOptions, TauriLaunchOptions, RealFirefoxLaunchOptions, RealChromeLaunchOptions, RealSafariLaunchOptions, RemoteEdgeLaunchOptions, RemoteChromeLaunchOptions } from './types.js';
 import { launchTauri, type TauriSession } from './tauri.js';
 import { connectRealFirefox, RealFirefoxRestoreError, type RealFirefoxSession } from './real-firefox.js';
 import { connectRealChrome, type RealChromeSession } from './real-chrome.js';
 import { connectRemoteEdge, type RemoteEdgeSession } from './remote-edge.js';
+import { connectRemoteChrome, type RemoteChromeSession } from './remote-chrome.js';
 import { connectRealSafari, protectedRealSafariPids, type RealSafariSession } from './real-safari.js';
 import { connectFirefoxExt, type FirefoxExtSession } from './firefox-ext.js';
 import { redactInventoryUrl } from './url.js';
 
-type LaunchOptions = ChromiumLaunchOptions | ElectronLaunchOptions | TauriLaunchOptions | RealFirefoxLaunchOptions | RealChromeLaunchOptions | RealSafariLaunchOptions | RemoteEdgeLaunchOptions;
+type LaunchOptions = ChromiumLaunchOptions | ElectronLaunchOptions | TauriLaunchOptions | RealFirefoxLaunchOptions | RealChromeLaunchOptions | RealSafariLaunchOptions | RemoteEdgeLaunchOptions | RemoteChromeLaunchOptions;
 
 class SessionManager {
   private sessions: Map<string, BrowserSession> = new Map();
@@ -22,7 +23,7 @@ class SessionManager {
       throw new Error(`Session '${name}' already exists`);
     }
 
-    if ((type === 'real-firefox' || type === 'real-chrome' || type === 'real-safari' || type === 'firefox-ext' || type === 'remote-edge') && storageState !== undefined) {
+    if ((type === 'real-firefox' || type === 'real-chrome' || type === 'real-safari' || type === 'firefox-ext' || type === 'remote-edge' || type === 'remote-chrome') && storageState !== undefined) {
       throw new Error(
         `storage_load is not supported for ${type} sessions (${type} never imports or stores cookies, storage state, or credentials)`,
       );
@@ -47,6 +48,7 @@ class SessionManager {
     let realFirefox: RealFirefoxSession | FirefoxExtSession | undefined;
     let realChrome: RealChromeSession | undefined;
     let remoteEdge: RemoteEdgeSession | undefined;
+    let remoteChrome: RemoteChromeSession | undefined;
     let realSafari: RealSafariSession | undefined;
     let sessionRef: BrowserSession | undefined;
 
@@ -107,6 +109,31 @@ class SessionManager {
       browser = edge.chrome.browser;
       context = edge.chrome.context;
       page = edge.chrome.currentPage();
+    } else if (type === 'remote-chrome') {
+      const chromeLaunch = (launch as RemoteChromeLaunchOptions | undefined) ?? {
+        sshPath: '',
+        host: '',
+        remotePort: 0,
+        localPort: 0,
+      };
+      const remote = await connectRemoteChrome(
+        { ...chromeLaunch, sessionName: name },
+        {
+          consoleMessages,
+          networkRequests,
+          onActivePageChange: (nextPage) => {
+            if (sessionRef) {
+              sessionRef.page = nextPage;
+              sessionRef.refMap = {};
+            }
+          },
+        },
+      );
+      remoteChrome = remote;
+      realChrome = remote.chrome;
+      browser = remote.chrome.browser;
+      context = remote.chrome.context;
+      page = remote.chrome.currentPage();
     } else if (type === 'real-safari') {
       const safariLaunch = (launch as RealSafariLaunchOptions | undefined) ?? {};
       realSafari = await connectRealSafari({ ...safariLaunch, sessionName: name });
@@ -173,7 +200,7 @@ class SessionManager {
       throw new Error(`Unknown browser type: ${type}`);
     }
 
-    if (type !== 'tauri' && type !== 'real-firefox' && type !== 'real-chrome' && type !== 'remote-edge' && type !== 'real-safari' && type !== 'firefox-ext') {
+    if (type !== 'tauri' && type !== 'real-firefox' && type !== 'real-chrome' && type !== 'remote-edge' && type !== 'remote-chrome' && type !== 'real-safari' && type !== 'firefox-ext') {
       // Set up console message listener
       page.on('console', (msg) => {
         consoleMessages.push({
@@ -237,6 +264,7 @@ class SessionManager {
       realFirefox,
       realChrome,
       remoteEdge,
+      remoteChrome,
       realSafari,
     };
     sessionRef = session;
@@ -275,6 +303,8 @@ class SessionManager {
     try {
       if (session.type === 'remote-edge' && session.remoteEdge) {
         await session.remoteEdge.close();
+      } else if (session.type === 'remote-chrome' && session.remoteChrome) {
+        await session.remoteChrome.close();
       } else if (session.type === 'real-chrome' && session.realChrome) {
         await session.realChrome.close();
       } else if (session.type === 'real-safari' && session.realSafari) {
@@ -311,7 +341,7 @@ class SessionManager {
             ? String(session.tauri?.hello.href ?? "")
             : session.type === 'real-firefox' || session.type === 'firefox-ext'
             ? String(session.realFirefox?.currentUrl() ?? "")
-            : session.type === 'real-chrome' || session.type === 'remote-edge'
+            : session.type === 'real-chrome' || session.type === 'remote-edge' || session.type === 'remote-chrome'
             ? String(session.realChrome?.currentUrl() ?? "")
             : session.type === 'real-safari'
             ? String(session.realSafari?.currentUrl() ?? "")
