@@ -1,5 +1,5 @@
 {
-  "summary": "Browserplex provides a bp CLI and MCP stdio server for named browser and app automation sessions, backed by shared actions and a persistent local daemon. It supports isolated engines, attached browsers, a Firefox native-messaging extension and optional Firefox signing tooling.",
+  "summary": "Browserplex provides a bp CLI and MCP stdio server for named browser and app automation sessions, backed by shared actions and a persistent local daemon. It supports isolated engines, attached browsers, a Firefox native-messaging extension and optional Firefox signing tooling, including an owned safaridriver session for Safari.",
   "concepts": [
     {
       "id": "interfaces",
@@ -148,6 +148,15 @@
               "files": [
                 "src/core/tauri.ts"
               ]
+            },
+            {
+              "id": "safaridriver",
+              "name": "Safari WebDriver adapter",
+              "summary": "Spawns one safaridriver on a concrete 127.0.0.1 port and drives an isolated Safari automation window over W3C WebDriver. The spawn is claimed before the port wait. POST /session happens only when that pid is the listener, so a ready /status from another process is not attached. Port 0, --enable, --mcp, and --bidi are not passed.",
+              "role": "service",
+              "files": [
+                "src/core/real-safari.ts"
+              ]
             }
           ]
         }
@@ -176,11 +185,12 @@
           "role": "core",
           "files": [
             "src/__tests__/commands.test.ts",
+            "src/__tests__/firefox-ext-unit.test.ts",
             "src/__tests__/mcp-schema.test.ts",
             "src/__tests__/protocol.test.ts",
-            "src/__tests__/firefox-ext-unit.test.ts",
             "src/__tests__/real-chrome-unit.test.ts",
             "src/__tests__/real-firefox-unit.test.ts",
+            "src/__tests__/real-safari-unit.test.ts",
             "src/__tests__/reaper.test.ts",
             "src/__tests__/tauri.test.ts",
             "vitest.config.ts"
@@ -292,7 +302,6 @@
             "docs/firefox-ext-acceptance.md",
             "docs/firefox-ext.md",
             "docs/firefox-signing.md",
-            "docs/qa-electron-keychain-incident.md",
             "docs/plans/bp-cli.md",
             "docs/plans/process/browserplex-2mv-DOCS.md",
             "docs/plans/process/browserplex-2mv-PLAN.md",
@@ -319,8 +328,10 @@
             "docs/plans/process/browserplex-7p0.7-PLAN.md",
             "docs/plans/process/browserplex-7p0.7-VERIFY.md",
             "docs/plans/process/browserplex-le1-VERIFY.md",
+            "docs/qa-electron-keychain-incident.md",
             "docs/real-chrome.md",
             "docs/real-firefox.md",
+            "docs/real-safari.md",
             "docs/tauri.md"
           ]
         }
@@ -363,314 +374,269 @@
       "name": "Pinned local web-ext",
       "summary": "Optional signing CLI that contacts Mozilla signing services only when explicitly run.",
       "kind": "cli"
+    },
+    {
+      "id": "installed-safari",
+      "name": "Installed safaridriver",
+      "summary": "macOS safaridriver for the Safari shipped with the system. bp spawns one owned loopback process and does not attach to the user's profile.",
+      "kind": "platform"
     }
   ],
   "relationships": [
     {
       "from": "unit-tests",
       "to": "cli",
-      "label": "tests bp CLI",
-      "basis": "imports"
+      "label": "tests bp CLI"
     },
     {
       "from": "e2e-tests",
       "to": "daemon",
-      "label": "tests Session daemon and IPC",
-      "basis": "imports"
+      "label": "tests Session daemon and IPC"
     },
     {
       "from": "integration-tests",
       "to": "actions",
-      "label": "tests Shared actions",
-      "basis": "imports"
+      "label": "tests Shared actions"
     },
     {
       "from": "integration-tests",
       "to": "native-host",
-      "label": "tests Firefox native host",
-      "basis": "imports"
+      "label": "tests Firefox native host"
     },
     {
       "from": "unit-tests",
       "to": "actions",
-      "label": "tests Shared actions",
-      "basis": "imports"
+      "label": "tests Shared actions"
     },
     {
       "from": "unit-tests",
       "to": "ext-adapter",
-      "label": "tests Firefox extension adapter",
-      "basis": "imports"
+      "label": "tests Firefox extension adapter"
     },
     {
       "from": "unit-tests",
       "to": "native-host",
-      "label": "tests Firefox native host",
-      "basis": "imports"
+      "label": "tests Firefox native host"
     },
     {
       "from": "unit-tests",
       "to": "daemon",
-      "label": "tests Session daemon and IPC",
-      "basis": "imports"
+      "label": "tests Session daemon and IPC"
     },
     {
       "from": "integration-tests",
       "to": "cdp",
-      "label": "tests Chrome CDP adapter",
-      "basis": "imports"
+      "label": "tests Chrome CDP adapter"
     },
     {
       "from": "unit-tests",
       "to": "cdp",
-      "label": "tests Chrome CDP adapter",
-      "basis": "imports"
+      "label": "tests Chrome CDP adapter"
     },
     {
       "from": "unit-tests",
       "to": "tauri",
-      "label": "tests Tauri automation bridge",
-      "basis": "imports"
+      "label": "tests Tauri automation bridge"
     },
     {
       "from": "integration-tests",
       "to": "bidi",
-      "label": "tests Firefox BiDi adapter",
-      "basis": "imports"
+      "label": "tests Firefox BiDi adapter"
     },
     {
       "from": "unit-tests",
       "to": "bidi",
-      "label": "tests Firefox BiDi adapter",
-      "basis": "imports"
+      "label": "tests Firefox BiDi adapter"
     },
     {
       "from": "unit-tests",
       "to": "sessions",
-      "label": "tests Named sessions",
-      "basis": "imports"
+      "label": "tests Named sessions"
     },
     {
       "from": "integration-tests",
       "to": "contracts",
-      "label": "tests Runtime and contracts",
-      "basis": "imports"
+      "label": "tests Runtime and contracts"
     },
     {
       "from": "cli",
       "to": "contracts",
-      "label": "uses Runtime and contracts",
-      "basis": "imports"
+      "label": "uses Runtime and contracts"
     },
     {
       "from": "cli",
       "to": "daemon",
-      "label": "uses Session daemon and IPC",
-      "basis": "imports"
+      "label": "uses Session daemon and IPC"
     },
     {
       "from": "actions",
       "to": "snapshots",
-      "label": "uses Snapshots and locators",
-      "basis": "imports"
+      "label": "uses Snapshots and locators"
     },
     {
       "from": "actions",
       "to": "contracts",
-      "label": "uses Runtime and contracts",
-      "basis": "imports"
+      "label": "uses Runtime and contracts"
     },
     {
       "from": "ext-adapter",
       "to": "bidi",
-      "label": "uses Firefox BiDi adapter",
-      "basis": "imports"
+      "label": "uses Firefox BiDi adapter"
     },
     {
       "from": "ext-adapter",
       "to": "contracts",
-      "label": "uses Runtime and contracts",
-      "basis": "imports"
+      "label": "uses Runtime and contracts"
     },
     {
       "from": "cdp",
       "to": "contracts",
-      "label": "uses Runtime and contracts",
-      "basis": "imports"
+      "label": "uses Runtime and contracts"
     },
     {
       "from": "bidi",
       "to": "snapshots",
-      "label": "uses Snapshots and locators",
-      "basis": "imports"
+      "label": "uses Snapshots and locators"
     },
     {
       "from": "bidi",
       "to": "contracts",
-      "label": "uses Runtime and contracts",
-      "basis": "imports"
+      "label": "uses Runtime and contracts"
     },
     {
       "from": "sessions",
       "to": "ext-adapter",
-      "label": "uses Firefox extension adapter",
-      "basis": "imports"
+      "label": "uses Firefox extension adapter"
     },
     {
       "from": "sessions",
       "to": "cdp",
-      "label": "uses Chrome CDP adapter",
-      "basis": "imports"
+      "label": "uses Chrome CDP adapter"
     },
     {
       "from": "sessions",
       "to": "bidi",
-      "label": "uses Firefox BiDi adapter",
-      "basis": "imports"
+      "label": "uses Firefox BiDi adapter"
     },
     {
       "from": "sessions",
       "to": "tauri",
-      "label": "uses Tauri automation bridge",
-      "basis": "imports"
+      "label": "uses Tauri automation bridge"
     },
     {
       "from": "sessions",
       "to": "contracts",
-      "label": "uses Runtime and contracts",
-      "basis": "imports"
+      "label": "uses Runtime and contracts"
     },
     {
       "from": "daemon",
       "to": "actions",
-      "label": "uses Shared actions",
-      "basis": "imports"
+      "label": "uses Shared actions"
     },
     {
       "from": "daemon",
       "to": "ext-adapter",
-      "label": "uses Firefox extension adapter",
-      "basis": "imports"
+      "label": "uses Firefox extension adapter"
     },
     {
       "from": "daemon",
       "to": "sessions",
-      "label": "uses Named sessions",
-      "basis": "imports"
+      "label": "uses Named sessions"
     },
     {
       "from": "native-host",
       "to": "daemon",
-      "label": "uses Session daemon and IPC",
-      "basis": "imports"
+      "label": "uses Session daemon and IPC"
     },
     {
       "from": "mcp",
       "to": "actions",
-      "label": "uses Shared actions",
-      "basis": "imports"
+      "label": "uses Shared actions"
     },
     {
       "from": "signing-tests",
       "to": "signing",
-      "label": "tests Optional Firefox signing",
-      "basis": "imports"
+      "label": "tests Optional Firefox signing"
     },
     {
       "from": "integration-tests",
       "to": "sessions",
-      "label": "tests Named sessions",
-      "basis": "imports"
+      "label": "tests Named sessions"
     },
     {
       "from": "unit-tests",
       "to": "contracts",
-      "label": "tests Runtime and contracts",
-      "basis": "imports"
+      "label": "tests Runtime and contracts"
     },
     {
       "from": "integration-tests",
       "to": "storage",
-      "label": "tests Stored browser state",
-      "basis": "imports"
+      "label": "tests Stored browser state"
     },
     {
       "from": "cli",
       "to": "native-host",
-      "label": "uses Firefox native host",
-      "basis": "imports"
+      "label": "uses Firefox native host"
     },
     {
       "from": "actions",
       "to": "sessions",
-      "label": "uses Named sessions",
-      "basis": "imports"
+      "label": "uses Named sessions"
     },
     {
       "from": "actions",
       "to": "storage",
-      "label": "uses Stored browser state",
-      "basis": "imports"
+      "label": "uses Stored browser state"
     },
     {
       "from": "snapshots",
       "to": "contracts",
-      "label": "uses Runtime and contracts",
-      "basis": "imports"
+      "label": "uses Runtime and contracts"
     },
     {
       "from": "storage",
       "to": "contracts",
-      "label": "uses Runtime and contracts",
-      "basis": "imports"
+      "label": "uses Runtime and contracts"
     },
     {
       "from": "contracts",
       "to": "ext-adapter",
-      "label": "uses Firefox extension adapter",
-      "basis": "imports"
+      "label": "uses Firefox extension adapter"
     },
     {
       "from": "contracts",
       "to": "cdp",
-      "label": "uses Chrome CDP adapter",
-      "basis": "imports"
+      "label": "uses Chrome CDP adapter"
     },
     {
       "from": "contracts",
       "to": "bidi",
-      "label": "uses Firefox BiDi adapter",
-      "basis": "imports"
+      "label": "uses Firefox BiDi adapter"
     },
     {
       "from": "contracts",
       "to": "tauri",
-      "label": "uses Tauri automation bridge",
-      "basis": "imports"
+      "label": "uses Tauri automation bridge"
     },
     {
       "from": "daemon",
       "to": "bidi",
-      "label": "uses Firefox BiDi adapter",
-      "basis": "imports"
+      "label": "uses Firefox BiDi adapter"
     },
     {
       "from": "native-host",
       "to": "ext-adapter",
-      "label": "uses Firefox extension adapter",
-      "basis": "imports"
+      "label": "uses Firefox extension adapter"
     },
     {
       "from": "mcp",
       "to": "sessions",
-      "label": "uses Named sessions",
-      "basis": "imports"
+      "label": "uses Named sessions"
     },
     {
       "from": "mcp",
       "to": "contracts",
-      "label": "uses Runtime and contracts",
-      "basis": "imports"
+      "label": "uses Runtime and contracts"
     },
     {
       "from": "daemon",
@@ -787,6 +753,43 @@
       "label": "runs isolated unlisted signing",
       "via": "child process",
       "at": "scripts/sign-firefox.mjs:signFirefox"
+    },
+    {
+      "from": "sessions",
+      "to": "safaridriver",
+      "label": "uses Safari WebDriver adapter"
+    },
+    {
+      "from": "daemon",
+      "to": "safaridriver",
+      "label": "keeps the spawned safaridriver pid out of the reaper ledger"
+    },
+    {
+      "from": "contracts",
+      "to": "safaridriver",
+      "label": "uses Safari WebDriver adapter"
+    },
+    {
+      "from": "safaridriver",
+      "to": "contracts",
+      "label": "uses Runtime and contracts"
+    },
+    {
+      "from": "safaridriver",
+      "to": "snapshots",
+      "label": "uses Snapshots and locators"
+    },
+    {
+      "from": "unit-tests",
+      "to": "safaridriver",
+      "label": "tests Safari WebDriver adapter"
+    },
+    {
+      "from": "safaridriver",
+      "to": "installed-safari",
+      "label": "drives an isolated automation window",
+      "via": "loopback W3C WebDriver",
+      "at": "src/core/real-safari.ts:connectRealSafari"
     }
   ]
 }
